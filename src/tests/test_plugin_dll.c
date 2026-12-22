@@ -474,9 +474,10 @@ typedef struct {
     const WCHAR* time; /* NULL: as proposed */
     WORD button;       /* IDCANCEL ("Close"), 1002 ("Copy to clipboard"), 1003 ("Go to folder"), 1007 ("File
                           versions") or 1011 ("Deleted files") */
-    DWORD wait_ms;
+    HANDLE returned; /* Set once FsExecuteFileW returned: no dialog to wait for any more */
     WORD steps[4];               /* Pressed first, in turn ("Size" 1009, "Space" 1010), each then waiting for... */
     const WCHAR* steps_wait[4];  /* ...this text in the details (up to 15 s); cleared after each dialog */
+    BOOL stuck; /* The button did not close the dialog */
     BOOL shown, found, go_enabled, versions_enabled, deleted_enabled, size_enabled, time_enabled;
     WCHAR details[8192];
     WCHAR initial[64];
@@ -487,7 +488,8 @@ typedef struct {
 
 static DWORD WINAPI answer_dialog(LPVOID param) {
     DialogAnswer* a = (DialogAnswer*)param;
-    for (DWORD waited = 0; waited < a->wait_ms; waited += 10) {
+    /* As long as the call runs, however slow the machine: a dialog nobody answers would never close */
+    while (WaitForSingleObject(a->returned, 10) == WAIT_TIMEOUT) {
         HWND dlg = FindWindowW(L"#32770", a->caption);
         if (dlg && IsWindowVisible(dlg)) { /* Shown once WM_INITDIALOG is done */
             Sleep(50);
@@ -516,9 +518,12 @@ static DWORD WINAPI answer_dialog(LPVOID param) {
             }
             GetDlgItemTextW(dlg, 1008, a->details, _countof(a->details));
             PostMessageW(dlg, WM_COMMAND, MAKEWPARAM(a->button, BN_CLICKED), 0);
+            if (WaitForSingleObject(a->returned, 20000) == WAIT_TIMEOUT) { /* Its button did not close it */
+                PostMessageW(dlg, WM_COMMAND, MAKEWPARAM(IDCANCEL, BN_CLICKED), 0);
+                a->stuck = TRUE; /* Fails the check instead of hanging */
+            }
             return 0;
         }
-        Sleep(10);
     }
     return 0;
 }
@@ -573,7 +578,7 @@ static void pump_messages(DWORD ms) {
     }
 }
 
-/* Alt+Enter on `remote` from `main_win`, the dialog (if any within a->wait_ms) answered: FS_EXEC_* */
+/* Alt+Enter on `remote` from `main_win`, the dialog (if any) answered: FS_EXEC_*; -100: not answered as asked */
 static int properties_with_dialog(const Plugin* p, HWND main_win, const WCHAR* remote, DialogAnswer* a) {
     static WCHAR name[MAX_PATH * 2];
     WCHAR properties[] = L"properties";
@@ -582,13 +587,20 @@ static int properties_with_dialog(const Plugin* p, HWND main_win, const WCHAR* r
     a->deleted_enabled = a->size_enabled = a->time_enabled = FALSE;
     a->initial[0] = a->path[0] = a->note[0] = a->details[0] = L'\0';
     a->default_id = a->focus_id = 0;
-    if (a->wait_ms == 0) a->wait_ms = 10000;
+    a->stuck    = FALSE;
+    a->returned = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!a->returned) return -100;
+    int rc   = -100;
     HANDLE t = CreateThread(NULL, 0, answer_dialog, a, 0, NULL);
-    int rc   = p->execute_w(main_win, name, properties);
-    if (t) {
+    if (t) { /* Without it nobody would close the dialog */
+        rc = p->execute_w(main_win, name, properties);
+        SetEvent(a->returned);
         WaitForSingleObject(t, INFINITE);
         CloseHandle(t);
+        if (a->stuck) rc = -100;
     }
+    CloseHandle(a->returned);
+    a->returned = NULL;
     memset(a->steps, 0, sizeof(a->steps));
     for (size_t i = 0; i < _countof(a->steps_wait); ++i) a->steps_wait[i] = NULL; /* memset: MSVC C4090 */
     return rc;
@@ -1356,7 +1368,6 @@ static void fake_versions(FakeSetup* s, HWND total_cmd) {
     answer.caption   = L"fk properties";
     answer.time      = NULL;
     answer.button    = 1007;
-    answer.wait_ms   = 10000;
     EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk\\vers\\report.docx", &answer) == FS_EXEC_OK &&
                     answer.found && answer.versions_enabled,
                 "Alt+Enter on a file of an S3 remote: File versions offered");
@@ -1534,7 +1545,6 @@ static void fake_as_of(FakeSetup* s) {
     answer.caption = L"fk properties";
     answer.button  = IDCANCEL;
     answer.time    = NULL;
-    answer.wait_ms = 1500;
     answer.steps[0]      = 1009;
     answer.steps_wait[0] = L"counted in";
     answer.steps[1]      = 1010;
@@ -1586,7 +1596,6 @@ static void fake_as_of(FakeSetup* s) {
     HWND total_cmd = fake_total_cmd();
     EXPECT_TRUE(total_cmd != NULL, "A stand-in for Total Commander's window");
     g_copydata.count = 0;
-    answer.wait_ms   = 10000;
     answer.time      = L" 2026-12-01 12:00 ";
     answer.button    = 1003;
     EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk\\ver-on", &answer) == FS_EXEC_OK && answer.found &&
