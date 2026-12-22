@@ -1,9 +1,11 @@
 /*
  * Tests of listing.c, the parser of what rclone prints: portable C, no Win32.
  */
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include "listing.h"
+#include "timestamp.h"
 
 static int g_tests_run    = 0;
 static int g_tests_failed = 0;
@@ -105,9 +107,14 @@ static void test_stream(void) {
 static char g_names[8][64];
 static int g_count;
 
-static void collect(void* ctx, const char* name) {
+static char g_types[8][16];
+
+static void collect(void* ctx, const char* name, const char* type) {
     (void)ctx;
-    if (g_count < 8) snprintf(g_names[g_count], sizeof(g_names[0]), "%s", name);
+    if (g_count < 8) {
+        snprintf(g_names[g_count], sizeof(g_names[0]), "%s", name);
+        snprintf(g_types[g_count], sizeof(g_types[0]), "%s", type);
+    }
     g_count++;
 }
 
@@ -124,6 +131,7 @@ static void test_remotes(void) {
     EXPECT_TRUE(g_count == 3 && strcmp(g_names[0], "ab") == 0 && strcmp(g_names[1], "My Drive") == 0 &&
                     strcmp(g_names[2], "\xC4\x8D" "e\xC5\xA1tina") == 0,
                 "From the file only, invalid names left out, rclone's order");
+    EXPECT_TRUE(strcmp(g_types[0], "local") == 0 && strcmp(g_types[1], "") == 0, "With the type, \"\" when missing");
     g_count = 0;
     EXPECT_TRUE(listing_parse_remotes(S("[]"), collect, NULL) && g_count == 0, "No remotes");
     EXPECT_TRUE(!listing_parse_remotes(S("{}"), collect, NULL), "Not an array");
@@ -154,12 +162,115 @@ static void test_names(void) {
                 "A single letter is a drive to rclone on Windows, never a remote");
 }
 
+/* The instant of an RFC 3339 text, for comparing */
+static uint64_t ticks_of(const char* rfc3339) {
+    Timestamp t;
+    return timestamp_parse(rfc3339, &t) ? t.utc_ticks : 0;
+}
+
+/* Labels of the times a remote is shown as of: to the millisecond, with the zone */
+static void test_labels(void) {
+    Timestamp t;
+    EXPECT_TRUE(timestamp_parse_label(S("2026-12-01 14.30.05"), 1, &t) && !t.has_zone && t.year == 2026 &&
+                    t.hour == 14 && t.second == 5 && t.nanosecond == 0 && t.utc_ticks == 0,
+                "A folder's label without a zone: local fields, placed by the caller");
+    EXPECT_TRUE(timestamp_parse_label(S("2026-12-01 14.30.05.250 +0100"), 1, &t) && t.has_zone &&
+                    t.offset_minutes == 60 && t.utc_ticks == ticks_of("2026-12-01T13:30:05.25Z"),
+                "With milliseconds and the zone: the instant");
+    EXPECT_TRUE(timestamp_parse_label(S("2026-12-01 14.30.05 -0530"), 1, &t) && t.offset_minutes == -330 &&
+                    t.utc_ticks == ticks_of("2026-12-01T20:00:05Z"),
+                "A zone west of UTC, with minutes");
+    static const char* const bad_strict[] = {
+        "2026-12-01 14:30:05",       "2026-12-01 14.30",           "2026-12-01",
+        "2026-12-01 14.30.05.25",    "2026-12-01 14.30.05 +01:00", "2026-12-01 14.30.05Z",
+        "2026-12-01 14.30.05 Z",     "2026-12-01 14.30.05+0100",   "2026-12-01  14.30.05",
+        " 2026-12-01 14.30.05",      "2026-02-29 14.30.05",        "1969-12-31 23.59.59",
+        "2026-12-01 24.00.00",       "2026-12-01 14.30.60",        "2026-12-01 14.30.05 +1500",
+        "2026-12-01T14.30.05",       "2026-1-01 14.30.05",         "1970-01-01 00.30.00 +0100",
+    };
+    for (size_t i = 0; i < sizeof(bad_strict) / sizeof(bad_strict[0]); ++i) {
+        EXPECT_TRUE(!timestamp_parse_label(bad_strict[i], strlen(bad_strict[i]), 1, &t), bad_strict[i]);
+    }
+    static const struct { const char* text; const char* utc; } typed[] = {
+        {" 2026-12-01 14:30 +01:00 ", "2026-12-01T13:30:00Z"}, {"2026-12-01T14:30:05Z", "2026-12-01T14:30:05Z"},
+        {"2026-12-01 14:30:05.5+01", "2026-12-01T13:30:05.5Z"}, {"2026-12-01 4:3:5.25 -0100", "2026-12-01T05:03:05.25Z"},
+        {"2026-12-01 14.30.05.250 +0100", "2026-12-01T13:30:05.25Z"}, {"2026-12-01 z", "2026-12-01T00:00:00Z"},
+    };
+    for (size_t i = 0; i < sizeof(typed) / sizeof(typed[0]); ++i) {
+        EXPECT_TRUE(timestamp_parse_label(typed[i].text, strlen(typed[i].text), 0, &t) && t.has_zone &&
+                        t.utc_ticks == ticks_of(typed[i].utc),
+                    typed[i].text);
+    }
+    EXPECT_TRUE(timestamp_parse_label(S("2026-12-01"), 0, &t) && !t.has_zone && t.hour == 0 &&
+                    timestamp_parse_label(S("2026-12-01 14:30"), 0, &t) && t.minute == 30 && !t.has_zone,
+                "Typed: a day, or hours and minutes, local");
+    static const char* const bad_typed[] = {"2026-12-01 14", "2026-12-01 14:30:05.1234", "2026-12-01 14:30 +1",
+                                            "2026-12-01 14:30 ++01", "x2026-12-01", "2026-12-01 14:30 CET", ""};
+    for (size_t i = 0; i < sizeof(bad_typed) / sizeof(bad_typed[0]); ++i) {
+        EXPECT_TRUE(!timestamp_parse_label(bad_typed[i], strlen(bad_typed[i]), 0, &t), bad_typed[i]);
+    }
+
+    char out[64];
+    uint64_t at = ticks_of("2026-12-01T13:30:05.25Z");
+    EXPECT_TRUE(timestamp_format_label(at, 60, TIMESTAMP_LABEL_FOLDER, out, sizeof(out)) == 29 &&
+                    strcmp(out, "2026-12-01 14.30.05.250 +0100") == 0,
+                "A folder's label in the zone given");
+    EXPECT_TRUE(timestamp_format_label(ticks_of("2026-12-31T23:30:00Z"), -90, TIMESTAMP_LABEL_TYPED, out,
+                                       sizeof(out)) > 0 &&
+                    strcmp(out, "2026-12-31 22:00:00 -01:30") == 0,
+                "Typed: ':', no milliseconds for a whole second");
+    EXPECT_TRUE(timestamp_format_label(ticks_of("2026-12-31T23:30:00Z"), 60, TIMESTAMP_LABEL_FOLDER | TIMESTAMP_LABEL_MS,
+                                       out, sizeof(out)) > 0 &&
+                    strcmp(out, "2027-01-01 00.30.00.000 +0100") == 0,
+                "Milliseconds asked for; across the year");
+    EXPECT_TRUE(timestamp_format_label(ticks_of("2024-02-29T12:00:00Z"), 0, 0, out, sizeof(out)) > 0 &&
+                    strcmp(out, "2024-02-29 12.00.00 +0000") == 0 &&
+                    timestamp_format_label(ticks_of("2000-03-01T00:00:00Z"), 0, 0, out, sizeof(out)) > 0 &&
+                    strcmp(out, "2000-03-01 00.00.00 +0000") == 0,
+                "Leap days");
+    EXPECT_TRUE(timestamp_parse_label(out, strlen(out), 1, &t) && t.utc_ticks == ticks_of("2000-03-01T00:00:00Z"),
+                "A label read back");
+    EXPECT_TRUE(timestamp_format_label(at, 60, 0, out, 29) == 0 && out[0] == '\0', "Too small: nothing");
+    EXPECT_TRUE(timestamp_format_rclone(at, out, sizeof(out)) == 30 && strcmp(out, "2026-12-01T13:30:05.250999999Z") == 0,
+                "For rclone: UTC, the end of the millisecond");
+    EXPECT_TRUE(timestamp_format_rclone(ticks_of("1969-12-31T23:59:59Z"), out, sizeof(out)) == 0 &&
+                    timestamp_format_rclone(at, out, 30) == 0,
+                "Not before 1970, nor into a buffer too small");
+}
+
+/* rclone's names of earlier versions (--s3-versions, --b2-versions) */
+static void test_versions(void) {
+    uint64_t ticks = 1;
+    EXPECT_TRUE(listing_version_of("report.docx", "report.docx", &ticks) == LISTING_VERSION_LATEST && ticks == 0,
+                "The file itself: the latest version");
+    EXPECT_TRUE(listing_version_of("report-v2026-12-01-120000-250.docx", "report.docx", &ticks) ==
+                        LISTING_VERSION_OLDER &&
+                    ticks == ticks_of("2026-12-01T12:00:00.25Z"),
+                "An earlier version, the time in UTC to the millisecond");
+    EXPECT_TRUE(listing_version_of("a.tar-v2026-12-01-120000-000.gz", "a.tar.gz", &ticks) == LISTING_VERSION_OLDER &&
+                    listing_version_of("README-v2026-12-01-120000-000", "README", &ticks) == LISTING_VERSION_OLDER &&
+                    listing_version_of(".env-v2026-12-01-120000-000", ".env", &ticks) == LISTING_VERSION_OLDER,
+                "Before the last extension; without one at the end, also for a name starting with '.'");
+    static const struct { const char* name; const char* file; } other[] = {
+        {"report-v2026-12-01-120000-250.docx", "other.docx"}, {"report-v2026-12-01-120000-250.doc", "report.docx"},
+        {"report.docx-v2026-12-01-120000-250", "report.docx"}, {"report-v2026-12-01-12000-250.docx", "report.docx"},
+        {"report-v2026-13-01-120000-250.docx", "report.docx"}, {"report-v2026-12-01-120060-250.docx", "report.docx"},
+        {"Report-v2026-12-01-120000-250.docx", "report.docx"}, {"report.docx", "Report.docx"},
+        {"xreport-v2026-12-01-120000-250.docx", "report.docx"}, {"-v2026-12-01-120000-250", "x"},
+    };
+    for (size_t i = 0; i < sizeof(other) / sizeof(other[0]); ++i) {
+        EXPECT_TRUE(listing_version_of(other[i].name, other[i].file, &ticks) == LISTING_VERSION_NONE, other[i].name);
+    }
+}
+
 int main(void) {
     printf("Running TCRcloneBrowser listing parser tests...\n");
     test_parse_item();
     test_stream();
     test_remotes();
     test_names();
+    test_labels();
+    test_versions();
     if (g_tests_failed == 0) {
         printf("[PASS] All %d assertions succeeded.\n", g_tests_run);
         return 0;

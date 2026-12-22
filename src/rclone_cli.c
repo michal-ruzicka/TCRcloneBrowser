@@ -767,6 +767,15 @@ static const WCHAR* no_modtime_arg(const RcloneAccess* access) {
     return (access && access->options && access->options->no_modtime) ? L"--no-modtime " : L"";
 }
 
+/* TRUE for "YYYY-MM-DDTHH:MM:SS.mmm999999Z" (timestamp_format_rclone: digits where the pattern has d) */
+static BOOL version_at_valid(const WCHAR* t) {
+    static const WCHAR pattern[] = L"dddd-dd-ddTdd:dd:dd.ddd999999Z";
+    for (size_t i = 0; i < _countof(pattern); ++i) {
+        if (pattern[i] == L'd' ? !(t[i] >= L'0' && t[i] <= L'9') : t[i] != pattern[i]) return FALSE;
+    }
+    return TRUE;
+}
+
 /* TRUE when `formats` is a list rclone takes for --drive-export-formats: letters, digits and ',' only */
 static BOOL export_formats_valid(const WCHAR* formats) {
     for (const WCHAR* p = formats; *p; ++p) {
@@ -806,6 +815,11 @@ static BOOL format_options(const RcloneOptions* o, WCHAR* out, size_t cap) {
         }
         APPEND_OPTION(L"--drive-export-formats %ls ", o->drive_export_formats);
     }
+    if (o->version_at[0] != L'\0') {
+        if (!version_at_valid(o->version_at) || o->versions) return FALSE;
+        APPEND_OPTION(L"--s3-version-at %ls --b2-version-at %ls ", o->version_at, o->version_at);
+    }
+    if (o->versions) APPEND_OPTION(L"--s3-versions --b2-versions ");
 #undef APPEND_OPTION
     return TRUE;
 }
@@ -1040,7 +1054,8 @@ static BOOL item_to_find_data(const ListingItem* item, WIN32_FIND_DATAW* fd) {
     return TRUE;
 }
 
-static void add_remote(void* ctx, const char* name) {
+static void add_remote(void* ctx, const char* name, const char* type) {
+    (void)type;
     FindList* list = (FindList*)ctx;
     WIN32_FIND_DATAW fd;
     memset(&fd, 0, sizeof(fd));
@@ -1159,6 +1174,107 @@ RcloneResult rclone_list_folder(
     }
     *out_items = st.list.items;
     *out_count = st.list.count;
+    return RCLONE_OK;
+}
+
+typedef struct {
+    ListingStream stream;
+    const char* file; /* UTF-8 */
+    RcloneVersion* items;
+    size_t count, cap;
+} ListVersionsState;
+
+static RcloneResult list_versions_line(const char* line, size_t len, void* ctx) {
+    ListVersionsState* st = (ListVersionsState*)ctx;
+    ListingItem item;
+    ListingStatus s = listing_stream_line(&st->stream, line, len, &item);
+    if (s == LISTING_BAD_JSON) return RCLONE_ERR_JSON_PARSE;
+    if (s == LISTING_SKIP || item.is_dir) return RCLONE_OK;
+    uint64_t ticks = 0;
+    if (listing_version_of(item.name, st->file, &ticks) == LISTING_VERSION_NONE) return RCLONE_OK;
+    RcloneVersion v;
+    memset(&v, 0, sizeof(v));
+    if (!item_to_find_data(&item, &v.find)) return RCLONE_OK;
+    utf8_to_wide_trunc(st->file, v.find.cFileName, MAX_PATH);
+    v.ticks = ticks;
+    if (st->count >= RCLONE_MAX_FOLDER_ENTRIES) return RCLONE_ERR_TOO_MANY;
+    if (st->count >= st->cap) {
+        size_t new_cap   = st->cap ? st->cap * 2 : 16;
+        RcloneVersion* p = (RcloneVersion*)realloc(st->items, new_cap * sizeof(RcloneVersion));
+        if (!p) return RCLONE_ERR_OUT_OF_MEMORY;
+        st->items = p;
+        st->cap   = new_cap;
+    }
+    st->items[st->count++] = v;
+    return RCLONE_OK;
+}
+
+RcloneResult rclone_list_versions(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const WCHAR* remote,
+    const WCHAR* folder,
+    const WCHAR* file_name,
+    const RcloneExecOptions* options,
+    RcloneVersion** out_items,
+    size_t* out_count,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+) {
+    if (out_error_msg && err_capacity > 0) out_error_msg[0] = L'\0';
+    if (!rclone_exe || !access || !file_name || !out_items || !out_count) return RCLONE_ERR_INVALID_ARG;
+    *out_items = NULL;
+    *out_count = 0;
+    char file[LISTING_NAME_BYTES];
+    if (file_name[0] == L'\0' || wcschr(file_name, L'\\') ||
+        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, file_name, -1, file, (int)sizeof(file), NULL, NULL) <= 0) {
+        return RCLONE_ERR_INVALID_ARG;
+    }
+    RcloneResult res = RCLONE_OK;
+    WCHAR* target    = remote_argument(remote, folder, &res);
+    if (!target) return res;
+
+    /* The run's options, listing versions instead of as of a time, with the server's times */
+    RcloneOptions run_options;
+    memset(&run_options, 0, sizeof(run_options));
+    run_options.low_level_retries = -1;
+    if (access->options) run_options = *access->options;
+    run_options.version_at[0]   = L'\0';
+    run_options.versions        = TRUE;
+    run_options.server_modtime  = TRUE;
+    RcloneAccess run_access     = *access;
+    run_access.options          = &run_options;
+
+    WCHAR args[MAX_REMOTE_PATH * 2 + 64];
+    _snwprintf_s(args, _countof(args), _TRUNCATE, L"lsjson %ls--no-mimetype -- %ls", no_modtime_arg(&run_access),
+                 target);
+    free(target);
+
+    ListVersionsState st;
+    memset(&st, 0, sizeof(st));
+    listing_stream_init(&st.stream);
+    st.file = file;
+    RcloneExecOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    if (options) opts = *options;
+    opts.line_proc = list_versions_line;
+    opts.line_ctx  = &st;
+    RcloneCommandOutput cmd_out;
+    res = run_and_check(rclone_exe, &run_access, args, &opts, &cmd_out, out_error_msg, err_capacity);
+    if (res == RCLONE_OK) {
+        rclone_free_command_output(&cmd_out);
+        if (!listing_stream_complete(&st.stream)) res = RCLONE_ERR_JSON_PARSE;
+    }
+    if (res == RCLONE_ERR_TOO_MANY && out_error_msg && err_capacity > 0) {
+        _snwprintf_s(out_error_msg, err_capacity, _TRUNCATE, L"The file has more than %u versions, more than the plugin lists.",
+                     (unsigned)RCLONE_MAX_FOLDER_ENTRIES);
+    }
+    if (res != RCLONE_OK) {
+        free(st.items);
+        return res;
+    }
+    *out_items = st.items;
+    *out_count = st.count;
     return RCLONE_OK;
 }
 
@@ -1338,6 +1454,130 @@ static RcloneResult copy_commit(CopyState* st, const FILETIME* mtime) {
     }
     st->part_created = FALSE;
     return RCLONE_OK;
+}
+
+/* Copies a word of rclone's output (spaces and quotes around it dropped) if it is `allowed` characters only */
+static BOOL copy_word(const char* text, size_t len, BOOL (*allowed)(char c), WCHAR* out) {
+    while (len > 0 && (text[0] == ' ' || text[0] == '"' || text[0] == '\t' || text[0] == '\r' || text[0] == '\n')) {
+        text++;
+        len--;
+    }
+    while (len > 0 && (text[len - 1] == ' ' || text[len - 1] == '"' || text[len - 1] == '\t' || text[len - 1] == '\r' ||
+                       text[len - 1] == '\n')) {
+        len--;
+    }
+    if (len == 0 || len >= RCLONE_WORD_CHARS) return FALSE;
+    for (size_t i = 0; i < len; ++i) {
+        if (!allowed(text[i])) return FALSE;
+        out[i] = (WCHAR)(unsigned char)text[i];
+    }
+    out[len] = L'\0';
+    return TRUE;
+}
+
+static BOOL is_type_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+}
+
+static BOOL is_letter(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+typedef struct {
+    const char* name;
+    WCHAR* type;
+    BOOL found, valid;
+} RemoteTypeSearch;
+
+static void find_remote_type(void* ctx, const char* name, const char* type) {
+    RemoteTypeSearch* s = (RemoteTypeSearch*)ctx;
+    if (s->found || strcmp(name, s->name) != 0) return;
+    s->found = TRUE;
+    s->valid = copy_word(type, strlen(type), is_type_char, s->type);
+}
+
+RcloneResult rclone_remote_type(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const RcloneExecOptions* options,
+    const WCHAR* remote,
+    WCHAR* out_type,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+) {
+    if (out_error_msg && err_capacity > 0) out_error_msg[0] = L'\0';
+    if (!rclone_exe || !access || !remote || !out_type) return RCLONE_ERR_INVALID_ARG;
+    out_type[0] = L'\0';
+    char name[LISTING_NAME_BYTES];
+    size_t name_len = 0;
+    if (!component_utf8(remote, wcslen(remote), name, sizeof(name), &name_len) ||
+        !listing_remote_name_valid(name, name_len)) {
+        return RCLONE_ERR_INVALID_ARG;
+    }
+    RcloneCommandOutput cmd_out;
+    RcloneResult res = run_and_check(rclone_exe, access, L"listremotes --json", options, &cmd_out, out_error_msg,
+                                     err_capacity);
+    if (res != RCLONE_OK) return res;
+    RemoteTypeSearch search = {name, out_type, FALSE, FALSE};
+    if (!listing_parse_remotes(cmd_out.output, cmd_out.length, find_remote_type, &search)) {
+        res = RCLONE_ERR_JSON_PARSE;
+    } else if (!search.found) {
+        res = RCLONE_ERR_PATH_NOT_FOUND;
+        if (out_error_msg && err_capacity > 0) {
+            _snwprintf_s(out_error_msg, err_capacity, _TRUNCATE, L"The configuration file has no remote '%ls'.", remote);
+        }
+    } else if (!search.valid) {
+        out_type[0] = L'\0';
+        res         = RCLONE_ERR_JSON_PARSE;
+    }
+    rclone_free_command_output(&cmd_out);
+    return res;
+}
+
+RcloneResult rclone_bucket_versioning(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const RcloneExecOptions* options,
+    const WCHAR* remote,
+    const WCHAR* bucket,
+    WCHAR* out_status,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+) {
+    if (out_error_msg && err_capacity > 0) out_error_msg[0] = L'\0';
+    if (!rclone_exe || !access || !remote || !bucket || !out_status) return RCLONE_ERR_INVALID_ARG;
+    out_status[0] = L'\0';
+    if (bucket[0] == L'\0' || wcschr(bucket, L'\\') != NULL || wcslen(bucket) >= MAX_PATH) return RCLONE_ERR_INVALID_ARG;
+    WCHAR subpath[MAX_PATH + 1];
+    _snwprintf_s(subpath, _countof(subpath), _TRUNCATE, L"\\%ls", bucket);
+    RcloneResult res = RCLONE_OK;
+    WCHAR* target    = remote_argument(remote, subpath, &res);
+    if (!target) return res;
+    /* Exactly these arguments: one more would be a versioning status to set */
+    WCHAR args[MAX_REMOTE_PATH * 2 + 64];
+    _snwprintf_s(args, _countof(args), _TRUNCATE, L"backend versioning -- %ls", target);
+    free(target);
+
+    RcloneOptions plain; /* The run's options without version_at */
+    memset(&plain, 0, sizeof(plain));
+    RcloneAccess run = *access;
+    if (access->options) {
+        plain               = *access->options;
+        plain.version_at[0] = L'\0';
+        run.options         = &plain;
+    }
+    RcloneCommandOutput cmd_out;
+    res = run_and_check(rclone_exe, &run, args, options, &cmd_out, out_error_msg, err_capacity);
+    if (res != RCLONE_OK) return res;
+    if (!copy_word(cmd_out.output, cmd_out.length, is_letter, out_status)) {
+        out_status[0] = L'\0';
+        res           = RCLONE_ERR_JSON_PARSE;
+        if (out_error_msg && err_capacity > 0) {
+            wcsncpy_s(out_error_msg, err_capacity, L"rclone printed no versioning status.", _TRUNCATE);
+        }
+    }
+    rclone_free_command_output(&cmd_out);
+    return res;
 }
 
 RcloneResult rclone_copy_file(

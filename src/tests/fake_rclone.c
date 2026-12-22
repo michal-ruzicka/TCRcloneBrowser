@@ -7,7 +7,15 @@
  *
  * With FAKE_RCLONE_PASSWORD set, the configuration counts as encrypted with that password: rclone's
  * answers without RCLONE_CONFIG_PASS, or with another one, come first. FAKE_RCLONE_LOG names a file
- * every command line is appended to.
+ * every command line is appended to. FAKE_RCLONE_F_TYPE sets the type listremotes gives "fk" (local).
+ * `backend versioning -- fk:<bucket>` prints "Enabled" for bucket ver-on, "Unversioned" for ver-off
+ * and fails for any other; with anything after the target (what would set versioning) it prints
+ * VERSIONING SET and fails, so that a test sees it.
+ *
+ * The folder "vers" holds report.docx and other.txt; with --s3-versions it lists their earlier
+ * versions as rclone names them (report-v2026-12-01-120000-250.docx) and a folder named like one.
+ * `cat` of vers/report.docx prints the --s3-version-at time it was given, or "now". rclone refuses
+ * --s3-versions together with --s3-version-at, and so does the fake.
  */
 #ifndef UNICODE
 #define UNICODE
@@ -63,7 +71,7 @@ static int check_password(void) {
 
 /*
  * `lsjson --stat`: the remote's root and "dir" (also "list-file", a folder holding a file of its own
- * name) are folders, "missing" is not there, "garbage" is no rclone object, and any other path is a
+ * name, and the buckets "ver-on" and "ver-off") are folders, "missing" is not there, "garbage" is no rclone object, and any other path is a
  * file named after its last component, of 5 bytes ("empty": 0, "slow": 3), so the plugin copies it
  * and its mode decides what `cat` does
  */
@@ -81,7 +89,8 @@ static int stat_mode(const char* mode) {
                 "\t\"IsDir\": true\n}\n");
         return 0;
     }
-    if (strcmp(mode, "dir") == 0 || strcmp(mode, "list-file") == 0) {
+    if (strcmp(mode, "dir") == 0 || strcmp(mode, "list-file") == 0 || strcmp(mode, "ver-on") == 0 ||
+        strcmp(mode, "ver-off") == 0 || strcmp(mode, "vers") == 0) {
         printf("{\n\t\"Path\": \"%s\",\n\t\"Name\": \"%s\",\n\t\"Size\": -1,\n"
                "\t\"ModTime\": \"2026-12-20T09:30:00.123456789+01:00\",\n\t\"IsDir\": true\n}\n", mode, mode);
         fflush(stdout);
@@ -269,17 +278,27 @@ int main(int argc, char** argv) {
     const char* cmd = "";
     BOOL stat = FALSE;
     const char* target = NULL;
+    const char* sub    = ""; /* The backend command */
+    int after_end      = 0;  /* Arguments after the target */
+    const char* version_at = NULL;
+    BOOL versions          = FALSE;
     for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--s3-version-at") == 0 && i + 1 < argc) version_at = argv[i + 1];
+        if (strcmp(argv[i], "--s3-versions") == 0) versions = TRUE;
         if (strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "--contimeout") == 0 ||
-            strcmp(argv[i], "--low-level-retries") == 0 || strcmp(argv[i], "--drive-export-formats") == 0) {
+            strcmp(argv[i], "--low-level-retries") == 0 || strcmp(argv[i], "--drive-export-formats") == 0 ||
+            strcmp(argv[i], "--s3-version-at") == 0 || strcmp(argv[i], "--b2-version-at") == 0) {
             i++;
         } else if (strcmp(argv[i], "--") == 0) {
-            target = i + 1 < argc ? argv[i + 1] : NULL;
+            target    = i + 1 < argc ? argv[i + 1] : NULL;
+            after_end = argc - i - 2;
             break;
         } else if (strcmp(argv[i], "--stat") == 0) {
             stat = TRUE;
         } else if (strncmp(argv[i], "--", 2) != 0 && cmd[0] == '\0') {
             cmd = argv[i];
+        } else if (strncmp(argv[i], "--", 2) != 0 && sub[0] == '\0') {
+            sub = argv[i];
         }
     }
 
@@ -305,7 +324,11 @@ int main(int argc, char** argv) {
             put_out("fk:\nloc:\n");
             return 0;
         }
-        put_out("[{\"name\":\"fk\",\"type\":\"local\",\"source\":\"file\",\"description\":\"\"},"
+        char f_type[32] = "local";
+        GetEnvironmentVariableA("FAKE_RCLONE_F_TYPE", f_type, sizeof(f_type));
+        printf("[{\"name\":\"fk\",\"type\":\"%s\",\"source\":\"file\",\"description\":\"\"},", f_type);
+        fflush(stdout);
+        put_out(
                 "{\"name\":\"My Drive\",\"type\":\"drive\",\"source\":\"file\",\"description\":\"x\"},"
                 "{\"name\":\"fromenv\",\"type\":\"local\",\"source\":\"environment\",\"description\":\"\"},"
                 "{\"name\":\"-dash\",\"type\":\"local\",\"source\":\"file\",\"description\":\"\"},"
@@ -316,7 +339,53 @@ int main(int argc, char** argv) {
         log_json("critical", "Failed to create file system for \\\"x:\\\": didn't find section in config file (\\\"x\\\")");
         return 1;
     }
-    int rc = run_mode(cmd, stat, target + 3);
+    if (strcmp(cmd, "backend") == 0) {
+        if (strcmp(sub, "versioning") != 0 || after_end != 0) {
+            put_out("VERSIONING SET\n");
+            return 9;
+        }
+        if (strcmp(target, "fk:ver-on") == 0) {
+            put_out("\"Enabled\"\n");
+            return 0;
+        }
+        if (strcmp(target, "fk:ver-off") == 0) {
+            put_out("Unversioned\n");
+            return 0;
+        }
+        log_json("error", "AccessDenied: no permission to read the versioning of the bucket");
+        return 1;
+    }
+    const char* mode = target + 3;
+    if (versions && version_at) {
+        log_json("critical", "Failed to create file system: s3: can't use --s3-versions and --s3-version-at at the same time");
+        return 1;
+    }
+    if (strcmp(mode, "vers") == 0 && strcmp(cmd, "lsjson") == 0 && !stat) {
+        put_out("[\n" ITEM("report.docx", "report.docx", "5", "2026-12-20T09:30:00Z", "false") ",\n");
+        if (versions) {
+            put_out(ITEM("report-v2026-12-01-120000-250.docx", "report-v2026-12-01-120000-250.docx", "4",
+                         "2026-12-01T12:00:00.25Z", "false") ",\n");
+            put_out(ITEM("report-v2026-07-01-090000-000.docx", "report-v2026-07-01-090000-000.docx", "3",
+                         "2026-07-01T09:00:00Z", "false") ",\n");
+            put_out(ITEM("report-v2026-10-01-000000-000.docx", "report-v2026-10-01-000000-000.docx", "-1",
+                         "2026-10-01T00:00:00Z", "true") ",\n");
+            put_out(ITEM("other-v2026-12-01-120000-250.txt", "other-v2026-12-01-120000-250.txt", "2",
+                         "2026-12-01T12:00:00.25Z", "false") ",\n");
+        }
+        put_out(ITEM("other.txt", "other.txt", "2", "2026-12-20T09:30:00Z", "false") "\n]\n");
+        return 0;
+    }
+    if (strncmp(mode, "vers/", 5) == 0 && strchr(mode + 5, '/') == NULL && strcmp(cmd, "lsjson") == 0 && !stat) {
+        printf("[\n{\"Path\":\"%s\",\"Name\":\"%s\",\"Size\":5,\"ModTime\":\"2026-12-20T09:30:00Z\",\"IsDir\":false}\n]\n",
+               mode + 5, mode + 5);
+        fflush(stdout);
+        return 0;
+    }
+    if (strcmp(mode, "vers/report.docx") == 0 && strcmp(cmd, "cat") == 0) {
+        put_out(version_at ? version_at : "now");
+        return 0;
+    }
+    int rc = run_mode(cmd, stat, mode);
     if (rc == -1) {
         for (int i = 1; i < argc; ++i) {
             put_out(argv[i]);

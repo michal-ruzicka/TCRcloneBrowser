@@ -278,6 +278,41 @@ static void test_exec_arguments_and_environment(void) {
     rclone_free_command_output(&out);
     all.drive_export_formats[0] = L'\0';
 
+    /* As of a time: both backends' options, the time exactly as "YYYY-MM-DDTHH:MM:SS.mmm999999Z" */
+    static RcloneOptions as_of;
+    memset(&as_of, 0, sizeof(as_of));
+    as_of.low_level_retries = -1;
+    wcscpy_s(as_of.version_at, _countof(as_of.version_at), L"2026-12-01T11:00:00.250999999Z");
+    with_options.options = &as_of;
+    res = run_fake(L"cat -- fk:args", &with_options, NULL, &out);
+    EXPECT_TRUE(res == RCLONE_OK &&
+                    strcmp(out.output, "--config|C:\\c.conf|--ask-password=false|--use-json-log|--s3-version-at|"
+                                       "2026-12-01T11:00:00.250999999Z|--b2-version-at|2026-12-01T11:00:00.250999999Z|"
+                                       "cat|--|fk:args|") == 0,
+                "VersionAt: --s3-version-at and --b2-version-at");
+    rclone_free_command_output(&out);
+    as_of.versions = TRUE;
+    res = run_fake(L"cat -- fk:args", &with_options, NULL, &out);
+    EXPECT_TRUE(res == RCLONE_ERR_INVALID_ARG, "Versions and a time together never reach rclone (it refuses them)");
+    rclone_free_command_output(&out);
+    as_of.version_at[0] = L'\0';
+    res = run_fake(L"cat -- fk:args", &with_options, NULL, &out);
+    EXPECT_TRUE(res == RCLONE_OK && strstr(out.output, "|--use-json-log|--s3-versions|--b2-versions|cat|") != NULL,
+                "Versions: --s3-versions and --b2-versions");
+    rclone_free_command_output(&out);
+    as_of.versions = FALSE;
+    static const WCHAR* const bad_times[] = {L"2026-12-01 11:00:00", L"2026-12-01T11:00:00Z",
+                                             L"2026-12-01T11:00:00.000Z", L"2026-12-01T11:00:00.0009999990Z",
+                                             L"2026-12-01T11:00:0x.000999999Z", L"2026-12-01T11:00:00.000999998Z",
+                                             L"2026-12-01T11:00Z --x"};
+    for (size_t i = 0; i < _countof(bad_times); ++i) {
+        wcsncpy_s(as_of.version_at, _countof(as_of.version_at), bad_times[i], _TRUNCATE);
+        res = run_fake(L"cat -- fk:args", &with_options, NULL, &out);
+        EXPECT_TRUE(res == RCLONE_ERR_INVALID_ARG, "Any other time never reaches rclone");
+        rclone_free_command_output(&out);
+    }
+    with_options.options = &all;
+
     /* NoModTime is an option of lsjson, also for --stat */
     WCHAR runs_log[MAX_PATH], err[512];
     swprintf_s(runs_log, MAX_PATH, L"%ls\\runs_nomodtime.log", g_test_dir);
@@ -490,6 +525,127 @@ static void test_list_remotes(void) {
     res = rclone_list_remotes(g_fake, ACCESS(NULL, NULL, NULL), NULL, &items, &count, err, _countof(err));
     EXPECT_TRUE(res == RCLONE_ERR_PASSWORD_NEEDED && items == NULL, "An encrypted configuration needs its password");
     SetEnvironmentVariableW(L"FAKE_RCLONE_PASSWORD", NULL);
+}
+
+/* A remote's type from `rclone listremotes --json` */
+static void test_remote_type(void) {
+    WCHAR type[RCLONE_WORD_CHARS], err[512];
+    EXPECT_TRUE(rclone_remote_type(g_fake, ACCESS(NULL, NULL, NULL), NULL, L"My Drive", type, err, _countof(err)) ==
+                        RCLONE_OK && wcscmp(type, L"drive") == 0,
+                "The type of a remote");
+    SetEnvironmentVariableW(L"FAKE_RCLONE_F_TYPE", L"s3");
+    EXPECT_TRUE(rclone_remote_type(g_fake, ACCESS(NULL, NULL, NULL), NULL, L"fk", type, err, _countof(err)) ==
+                        RCLONE_OK && wcscmp(type, L"s3") == 0,
+                "...as rclone reports it");
+    SetEnvironmentVariableW(L"FAKE_RCLONE_F_TYPE", L"S3 x");
+    EXPECT_TRUE(rclone_remote_type(g_fake, ACCESS(NULL, NULL, NULL), NULL, L"fk", type, err, _countof(err)) ==
+                        RCLONE_ERR_JSON_PARSE && type[0] == L'\0',
+                "A type that is not lower case letters and digits is refused");
+    SetEnvironmentVariableW(L"FAKE_RCLONE_F_TYPE", NULL);
+    EXPECT_TRUE(rclone_remote_type(g_fake, ACCESS(NULL, NULL, NULL), NULL, L"fromenv", type, err, _countof(err)) ==
+                        RCLONE_ERR_PATH_NOT_FOUND && wcsstr(err, L"fromenv") != NULL,
+                "A remote not from the file is not there");
+    EXPECT_TRUE(rclone_remote_type(g_fake, ACCESS(NULL, NULL, NULL), NULL, L":s3", type, err, _countof(err)) ==
+                    RCLONE_ERR_INVALID_ARG,
+                "An unusable remote name is refused before rclone runs");
+}
+
+/*
+ * `rclone backend versioning -- <remote>:<bucket>`: read only. With one more argument the same
+ * command would set versioning; fake_rclone prints VERSIONING SET for anything after the target.
+ */
+static void test_bucket_versioning(void) {
+    WCHAR status[RCLONE_WORD_CHARS], err[512], runs_log[MAX_PATH];
+    swprintf_s(runs_log, MAX_PATH, L"%ls\\runs_versioning.log", g_test_dir);
+    DeleteFileW(runs_log);
+    SetEnvironmentVariableW(L"FAKE_RCLONE_LOG", runs_log);
+    static RcloneOptions as_of;
+    memset(&as_of, 0, sizeof(as_of));
+    as_of.low_level_retries = -1;
+    wcscpy_s(as_of.version_at, _countof(as_of.version_at), L"2026-12-01T11:00:00.000999999Z");
+    RcloneAccess access = {L"C:\\c.conf", NULL, NULL, &as_of};
+    EXPECT_TRUE(rclone_bucket_versioning(g_fake, &access, NULL, L"fk", L"ver-on", status, err, _countof(err)) ==
+                        RCLONE_OK && wcscmp(status, L"Enabled") == 0,
+                "Versioning enabled (rclone's quotes removed)");
+    EXPECT_TRUE(rclone_bucket_versioning(g_fake, &access, NULL, L"fk", L"ver-off", status, err, _countof(err)) ==
+                        RCLONE_OK && wcscmp(status, L"Unversioned") == 0,
+                "Never enabled");
+    EXPECT_TRUE(rclone_bucket_versioning(g_fake, &access, NULL, L"fk", L"denied", status, err, _countof(err)) ==
+                        RCLONE_ERR_CLI_FAILED && wcsstr(err, L"AccessDenied") != NULL && status[0] == L'\0',
+                "rclone's error when it cannot be read");
+    SetEnvironmentVariableW(L"FAKE_RCLONE_LOG", NULL);
+    EXPECT_TRUE(file_contains(runs_log, "--config|C:\\c.conf|--ask-password=false|--use-json-log|backend|versioning|--|"
+                                        "fk:ver-on\n") &&
+                    !file_contains(runs_log, "version-at") && !file_contains(runs_log, "VERSIONING SET"),
+                "Exactly `backend versioning -- fk:<bucket>`: nothing after the bucket, no VersionAt");
+    DeleteFileW(runs_log);
+    EXPECT_TRUE(rclone_bucket_versioning(g_fake, &access, NULL, L"fk", L"a\\b", status, err, _countof(err)) ==
+                        RCLONE_ERR_INVALID_ARG &&
+                    rclone_bucket_versioning(g_fake, &access, NULL, L"fk", L"", status, err, _countof(err)) ==
+                        RCLONE_ERR_INVALID_ARG &&
+                    rclone_bucket_versioning(g_fake, &access, NULL, L"fk", L"..", status, err, _countof(err)) ==
+                        RCLONE_ERR_INVALID_ARG &&
+                    rclone_bucket_versioning(g_fake, &access, NULL, L"x:y", L"b", status, err, _countof(err)) ==
+                        RCLONE_ERR_INVALID_ARG,
+                "A bucket is one usable component of a usable remote");
+    /* A bucket named like an argument still is the one argument after "--" */
+    EXPECT_TRUE(rclone_bucket_versioning(g_fake, &access, NULL, L"fk", L"x \"Suspended", status, err, _countof(err)) ==
+                    RCLONE_ERR_CLI_FAILED,
+                "A bucket name with a quote and a space stays one argument");
+}
+
+/*
+ * `rclone lsjson --s3-versions --b2-versions` of the file's folder: the file's versions only, the
+ * server's times, never with a time to show the remote as of (rclone refuses both)
+ */
+static void test_list_versions(void) {
+    WCHAR err[512], runs_log[MAX_PATH];
+    swprintf_s(runs_log, MAX_PATH, L"%ls\\runs_versions.log", g_test_dir);
+    DeleteFileW(runs_log);
+    SetEnvironmentVariableW(L"FAKE_RCLONE_LOG", runs_log);
+    static RcloneOptions as_of;
+    memset(&as_of, 0, sizeof(as_of));
+    as_of.low_level_retries = -1;
+    wcscpy_s(as_of.version_at, _countof(as_of.version_at), L"2026-12-01T11:00:00.000999999Z");
+    RcloneAccess access = {L"C:\\c.conf", NULL, NULL, &as_of};
+    RcloneVersion* v    = NULL;
+    size_t count        = 0;
+    RcloneResult res = rclone_list_versions(g_fake, &access, L"fk", L"\\vers", L"report.docx", NULL, &v, &count, err,
+                                            _countof(err));
+    EXPECT_TRUE(res == RCLONE_OK && count == 3 && v != NULL, "The latest and two earlier versions; other files and a "
+                                                             "folder named like a version left out");
+    EXPECT_TRUE(wcscmp(v[0].find.cFileName, L"report.docx") == 0 && v[0].ticks == 0 && v[0].find.nFileSizeLow == 5,
+                "The latest: its own name, no version time");
+    EXPECT_TRUE(wcscmp(v[1].find.cFileName, L"report.docx") == 0 && v[1].find.nFileSizeLow == 4 &&
+                    v[1].ticks == utc_ticks(2026, 12, 1, 12, 0, 0, 250),
+                "An earlier version: the file's name, the time from rclone's name to the millisecond");
+    EXPECT_TRUE(v[2].ticks == utc_ticks(2026, 7, 1, 9, 0, 0, 0) && v[2].find.nFileSizeLow == 3, "...and an older one");
+    free(v);
+    v = NULL; /* /analyze (C6001) does not know the next call writes it */
+    EXPECT_TRUE(file_contains(runs_log, "--config|C:\\c.conf|--ask-password=false|--use-json-log|--use-server-modtime|"
+                                        "--s3-versions|--b2-versions|lsjson|--no-mimetype|--|fk:vers\n") &&
+                    !file_contains(runs_log, "version-at"),
+                "Exactly lsjson --s3-versions --b2-versions of the folder, server times, no time to show it as of");
+    as_of.no_modtime = TRUE;
+    res = rclone_list_versions(g_fake, &access, L"fk", L"\\vers", L"other.txt", NULL, &v, &count, err, _countof(err));
+    EXPECT_TRUE(res == RCLONE_OK && count == 2 && v[0].ticks == utc_ticks(2026, 12, 1, 12, 0, 0, 250) && v[1].ticks == 0,
+                "Another file's versions, in rclone's order");
+    free(v);
+    v = NULL;
+    EXPECT_TRUE(file_contains(runs_log, "--use-json-log|--s3-versions|--b2-versions|lsjson|--no-modtime|--no-mimetype|"
+                                        "--|fk:vers\n"),
+                "NoModTime: no time at all, not the server's");
+    res = rclone_list_versions(g_fake, &access, L"fk", L"\\vers", L"none.txt", NULL, &v, &count, err, _countof(err));
+    EXPECT_TRUE(res == RCLONE_OK && count == 0 && v == NULL, "A file without versions there: none");
+    EXPECT_TRUE(rclone_list_versions(g_fake, &access, L"fk", L"\\vers", L"a\\b", NULL, &v, &count, err,
+                                     _countof(err)) == RCLONE_ERR_INVALID_ARG &&
+                    rclone_list_versions(g_fake, &access, L"fk", L"\\vers", L"", NULL, &v, &count, err,
+                                         _countof(err)) == RCLONE_ERR_INVALID_ARG &&
+                    rclone_list_versions(g_fake, &access, L"fk", L"\\..", L"x", NULL, &v, &count, err,
+                                         _countof(err)) == RCLONE_ERR_INVALID_ARG,
+                "A file name is one component, the folder a usable path");
+    SetEnvironmentVariableW(L"FAKE_RCLONE_LOG", NULL);
+    DeleteFileW(runs_log);
 }
 
 /* `rclone lsjson`: read line by line, strictly */
@@ -839,6 +995,9 @@ int main(void) {
     test_exec_limits_and_failures();
     test_read_version();
     test_list_remotes();
+    test_remote_type();
+    test_bucket_versioning();
+    test_list_versions();
     test_list_folder();
     test_stat();
     test_copy_file();

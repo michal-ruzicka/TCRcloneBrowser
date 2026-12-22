@@ -1,4 +1,5 @@
 #include "listing.h"
+#include <stdio.h>
 #include <string.h>
 #include "json.h"
 #include "timestamp.h"
@@ -125,7 +126,8 @@ int listing_stream_complete(const ListingStream* s) {
     return s->state == 3;
 }
 
-int listing_parse_remotes(const char* json, size_t len, void (*proc)(void* ctx, const char* name), void* ctx) {
+int listing_parse_remotes(const char* json, size_t len, void (*proc)(void* ctx, const char* name, const char* type),
+                          void* ctx) {
     JsonDoc* doc = json_parse(json, len);
     if (!doc) return 0;
     const JsonValue* root = json_root(doc);
@@ -136,14 +138,46 @@ int listing_parse_remotes(const char* json, size_t len, void (*proc)(void* ctx, 
     for (const JsonValue* r = root->child; r; r = r->next) {
         const char* name   = json_string(json_object_get(r, "name"));
         const char* source = json_string(json_object_get(r, "source"));
+        const char* type   = json_string(json_object_get(r, "type"));
         if (!name) {
             json_free(doc);
             return 0;
         }
         if (source && strcmp(source, "file") != 0) continue;
         if (!listing_remote_name_valid(name, strlen(name))) continue;
-        proc(ctx, name);
+        proc(ctx, name, type ? type : "");
     }
     json_free(doc);
     return 1;
+}
+
+/* "-v2006-01-02-150405-000": rclone's version suffix (lib/version, '.' before the milliseconds made '-') */
+#define VERSION_SUFFIX_LEN 23
+
+int listing_version_of(const char* name, const char* file, uint64_t* ticks) {
+    if (!name || !file || !ticks) return LISTING_VERSION_NONE;
+    *ticks = 0;
+    if (strcmp(name, file) == 0) return LISTING_VERSION_LATEST;
+    size_t len       = strlen(name);
+    const char* dot  = strrchr(name, '.');
+    size_t base_len  = dot && dot != name ? (size_t)(dot - name) : len; /* ".file" is all base */
+    if (base_len < VERSION_SUFFIX_LEN) return LISTING_VERSION_NONE;
+    const char* v = name + base_len - VERSION_SUFFIX_LEN;
+    static const char pattern[] = "-vdddd-dd-dd-dddddd-ddd";
+    for (size_t i = 0; i < VERSION_SUFFIX_LEN; ++i) {
+        if (pattern[i] == 'd' ? !(v[i] >= '0' && v[i] <= '9') : v[i] != pattern[i]) return LISTING_VERSION_NONE;
+    }
+    /* The rest must be `file`: the base before the suffix, then the extension */
+    size_t head = (size_t)(v - name), file_len = strlen(file), ext_len = len - base_len;
+    if (head + ext_len != file_len || memcmp(name, file, head) != 0 ||
+        memcmp(name + base_len, file + head, ext_len) != 0) {
+        return LISTING_VERSION_NONE;
+    }
+    char text[32];
+    snprintf(text, sizeof(text), "%.4s-%.2s-%.2sT%.2s:%.2s:%.2s.%.3sZ", v + 2, v + 7, v + 10, v + 13, v + 15, v + 17,
+             v + 20);
+    Timestamp t;
+    if (!timestamp_parse(text, &t) || t.second == 60) return LISTING_VERSION_NONE;
+    *ticks = t.utc_ticks;
+    return LISTING_VERSION_OLDER;
 }

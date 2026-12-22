@@ -63,13 +63,15 @@ ListingStatus listing_stream_line(ListingStream* s, const char* line, size_t len
 int listing_stream_complete(const ListingStream* s);
 
 /*
- * Calls `proc` with the name of every remote in `rclone listremotes --json` output (an array of
- * objects with a string "name"), in rclone's order. Remotes rclone reports from another source than
+ * Calls `proc` with the name and type of every remote in `rclone listremotes --json` output (an
+ * array of objects with a string "name"; "type", such as "s3", is "" when missing or not a
+ * string), in rclone's order. Remotes rclone reports from another source than
  * the configuration file ("source" other than "file", such as environment variables, which the
  * plugin never passes on) and names listing_remote_name_valid() refuses are left out. Returns 0
  * when the output is not such an array.
  */
-int listing_parse_remotes(const char* json, size_t len, void (*proc)(void* ctx, const char* name), void* ctx);
+int listing_parse_remotes(const char* json, size_t len, void (*proc)(void* ctx, const char* name, const char* type),
+                          void* ctx);
 
 /*
  * TRUE (1) for a name that can be one component of a Total Commander path: not empty, no '/' or
@@ -89,3 +91,18 @@ int listing_name_usable(const char* name, size_t len);
  * letter (rclone on Windows reads "C:" as the drive).
  */
 int listing_remote_name_valid(const char* name, size_t len);
+
+/* What listing_version_of() finds a name to be */
+#define LISTING_VERSION_NONE   0 /* Another file */
+#define LISTING_VERSION_LATEST 1 /* The file itself: its latest version */
+#define LISTING_VERSION_OLDER  2 /* An earlier version, *ticks its time */
+
+/*
+ * With --s3-versions or --b2-versions rclone lists the earlier versions of "report.docx" as
+ * "report-v2026-12-01-143000-500.docx": "-v" and the time the version was stored (UTC, to the
+ * millisecond) before the extension (lib/version of rclone 1.75.1: the extension is what follows
+ * the last '.', none for a name starting with its only '.'). Tells whether `name` (UTF-8) is
+ * `file` or one of its earlier versions, and the version's time in FILETIME ticks (UTC). A file
+ * whose own name ends that way is taken for a version, as rclone takes it.
+ */
+int listing_version_of(const char* name, const char* file, uint64_t* ticks);

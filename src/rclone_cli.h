@@ -5,8 +5,9 @@
 /*
  * Runs rclone.exe for the plugin: the only code that starts it. Every command is one of a fixed
  * set that reads and never writes a remote (rclone_read_version, rclone_list_remotes,
- * rclone_list_folder, rclone_stat, rclone_copy_file); no function takes rclone arguments from its
- * caller, so nothing in the plugin can make rclone change a remote.
+ * rclone_remote_type, rclone_list_folder, rclone_list_versions, rclone_stat, rclone_bucket_versioning,
+ * rclone_copy_file); no function takes rclone arguments from its caller, so nothing in the plugin
+ * can make rclone change a remote.
  */
 
 typedef enum {
@@ -56,6 +57,8 @@ typedef struct {
 
 /* Upper bound of RcloneOptions.drive_export_formats, terminator included */
 #define RCLONE_EXPORT_FORMATS_CHARS 64
+/* RcloneOptions.version_at: "YYYY-MM-DDTHH:MM:SS.mmm999999Z" and its terminator */
+#define RCLONE_VERSION_AT_CHARS 31
 
 /*
  * The plugin's own settings for one rclone run ([Config: <alias>] of TCRcloneBrowser.ini). Each
@@ -73,6 +76,12 @@ struct RcloneOptions {
     BOOL drive_trashed_only;   /* --drive-trashed-only */
     WCHAR drive_export_formats[RCLONE_EXPORT_FORMATS_CHARS]; /* --drive-export-formats: letters, digits and ',' only;
                                                                 empty: rclone's default */
+    WCHAR version_at[RCLONE_VERSION_AT_CHARS]; /* --s3-version-at and --b2-version-at, UTC as
+                                                  "YYYY-MM-DDTHH:MM:SS.mmm999999Z" (nothing else is
+                                                  passed, timestamp_format_rclone): the objects as
+                                                  they were then; empty: now */
+    BOOL versions; /* --s3-versions --b2-versions: earlier versions listed too (never with version_at,
+                      which rclone refuses; rclone_list_versions sets it) */
 };
 
 /* Polled about every 100 ms while rclone runs; TRUE stops it (RCLONE_ERR_CANCELLED) */
@@ -169,6 +178,71 @@ RcloneResult rclone_list_remotes(
     const RcloneAccess* access,
     const RcloneExecOptions* options,
     WIN32_FIND_DATAW** out_items,
+    size_t* out_count,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+);
+
+/* Upper bound of rclone_remote_type's type and rclone_bucket_versioning's status, terminator included */
+#define RCLONE_WORD_CHARS 32
+
+/*
+ * Runs `rclone listremotes --json` and stores the type of `remote` ("s3", "b2", "crypt"...: lower
+ * case letters and digits only) in `out_type` (RCLONE_WORD_CHARS). RCLONE_ERR_PATH_NOT_FOUND when
+ * the configuration file has no such remote, RCLONE_ERR_JSON_PARSE for a type of other characters.
+ */
+RcloneResult rclone_remote_type(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const RcloneExecOptions* options,
+    const WCHAR* remote,
+    WCHAR* out_type,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+);
+
+/*
+ * Reads whether the S3 bucket `bucket` (one path component) of `remote` keeps earlier versions:
+ * `rclone backend versioning -- <remote>:<bucket>`, with nothing after it. The same backend command
+ * *sets* versioning when given one more argument (rclone 1.75.1, setGetVersioning: writes only with
+ * exactly one), which is why the command line is fixed here and nothing is ever appended. The
+ * status ("Enabled", "Suspended", "Unversioned": letters only, quotes rclone may print removed) goes
+ * to `out_status` (RCLONE_WORD_CHARS). RcloneOptions.version_at is not passed to it.
+ */
+RcloneResult rclone_bucket_versioning(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const RcloneExecOptions* options,
+    const WCHAR* remote,
+    const WCHAR* bucket,
+    WCHAR* out_status,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+);
+
+/* One version of a file (rclone_list_versions) */
+typedef struct {
+    WIN32_FIND_DATAW find; /* As rclone_list_folder lists it, the file's own name in cFileName */
+    ULONGLONG ticks;       /* When the version was stored (FILETIME ticks, UTC); 0: the latest version */
+} RcloneVersion;
+
+/*
+ * The versions of the file `file_name` in the folder `folder` (rclone_remote_path) of an S3 or B2
+ * remote: `rclone lsjson --s3-versions --b2-versions --no-mimetype -- <remote>:<folder>`, the run's
+ * options otherwise, except that version_at is never passed (rclone refuses both) and the times
+ * are the server's (--use-server-modtime unless no_modtime: else S3 reads every version with a
+ * HEAD request). Only entries listing_version_of() takes for `file_name` are kept, in rclone's
+ * order; *out_items (free()) is NULL when there are none. A remote of another type lists no
+ * earlier versions, only the latest.
+ */
+RcloneResult rclone_list_versions(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const WCHAR* remote,
+    const WCHAR* folder,
+    const WCHAR* file_name,
+    const RcloneExecOptions* options,
+    RcloneVersion** out_items,
     size_t* out_count,
     WCHAR* out_error_msg,
     size_t err_capacity
