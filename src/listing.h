@@ -1,0 +1,91 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+/*
+ * What rclone prints about a remote, parsed strictly: `rclone lsjson` (one folder), `rclone lsjson
+ * --stat` (one file or folder) and `rclone listremotes --json` (the remotes of a configuration).
+ *
+ * Portable C11 with no Win32 dependency, so it can be tested and fuzzed on any platform; rclone_cli.c
+ * turns the items into Total Commander's WIN32_FIND_DATAW.
+ */
+
+/* Longest name kept, in bytes of UTF-8: 255 UTF-16 units (MAX_PATH - 1) take at most 3 bytes each */
+#define LISTING_NAME_BYTES (255 * 3 + 1)
+
+/* "unknown" for ListingItem.size and .mtime */
+#define LISTING_SIZE_UNKNOWN UINT64_MAX
+#define LISTING_TIME_UNKNOWN 0u
+
+typedef struct {
+    char name[LISTING_NAME_BYTES]; /* UTF-8, one path component (listing_name_usable) */
+    uint64_t size;                 /* Bytes, or LISTING_SIZE_UNKNOWN (rclone's -1: Google Docs, folders) */
+    uint64_t mtime;                /* FILETIME ticks (UTC), or LISTING_TIME_UNKNOWN */
+    int is_dir;
+} ListingItem;
+
+typedef enum {
+    LISTING_OK = 0,
+    LISTING_SKIP,    /* A valid item that is not listed: a name that cannot be a path component */
+    LISTING_BAD_JSON /* Not what rclone prints: the whole output is refused */
+} ListingStatus;
+
+/*
+ * One item of `rclone lsjson` output as a JSON object ({"Path":...,"Name":...,"Size":...,
+ * "ModTime":...,"IsDir":...}, also from `lsjson --stat`). "Name" (a string) and "IsDir" (true or
+ * false) are required; a "Size" that is not a non-negative integer and a "ModTime" that is not an
+ * RFC 3339 timestamp are unknown. LISTING_SKIP for a name listing_name_usable() refuses.
+ */
+ListingStatus listing_parse_item(const char* json, size_t len, ListingItem* out);
+
+/*
+ * `rclone lsjson` prints a JSON array with one item per line: "[", then each item followed by a
+ * comma except the last, then "]". ListingStream reads that line by line, so a folder of a
+ * million objects never has to be held as one document; anything else - an item before "[", text
+ * after "]", a missing comma, two items on a line - fails the listing.
+ */
+typedef struct {
+    int state; /* 0: before "[", 1: items (or "]"), 2: after an item without comma, 3: after "]" */
+} ListingStream;
+
+/* Starts reading a new listing */
+void listing_stream_init(ListingStream* s);
+
+/*
+ * Reads one line (without its line break; a trailing '\r' is ignored). LISTING_OK with `*out`
+ * filled when the line held an item to list, LISTING_SKIP for a line holding no item to list
+ * ("[", "]", a blank line, an item with an unusable name), LISTING_BAD_JSON when the output is not
+ * a listing.
+ */
+ListingStatus listing_stream_line(ListingStream* s, const char* line, size_t len, ListingItem* out);
+
+/* TRUE (1) when the stream ended after "]": a complete listing */
+int listing_stream_complete(const ListingStream* s);
+
+/*
+ * Calls `proc` with the name of every remote in `rclone listremotes --json` output (an array of
+ * objects with a string "name"), in rclone's order. Remotes rclone reports from another source than
+ * the configuration file ("source" other than "file", such as environment variables, which the
+ * plugin never passes on) and names listing_remote_name_valid() refuses are left out. Returns 0
+ * when the output is not such an array.
+ */
+int listing_parse_remotes(const char* json, size_t len, void (*proc)(void* ctx, const char* name), void* ctx);
+
+/*
+ * TRUE (1) for a name that can be one component of a Total Commander path: not empty, no '/' or
+ * '\\' (Total Commander joins the names it is given into the next path, also into the local path
+ * of a copy, so "..\\x" would leave the target folder), not only dots and spaces (Win32 strips
+ * those) and valid UTF-8. Names Windows cannot store as files ("a:b", "CON") are usable here: the
+ * panel shows them, and copying them is refused (config_is_plain_file_name).
+ */
+int listing_name_usable(const char* name, size_t len);
+
+/*
+ * TRUE (1) for a remote name the plugin passes to rclone: what rclone accepts as the name of a
+ * configured remote (letters, digits, '_', '.', '+', '@', '-' and spaces, neither starting with '-'
+ * or a space nor ending with a space; any non-ASCII character is left to rclone) and nothing that
+ * would make "<name>:" something else - no ':' (":s3:" defines a remote on the fly, which the
+ * plugin never allows), ',' (connection-string options) or path separator, and no single ASCII
+ * letter (rclone on Windows reads "C:" as the drive).
+ */
+int listing_remote_name_valid(const char* name, size_t len);
