@@ -1,0 +1,1725 @@
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#ifdef _MSC_VER
+/* Windows SDK 10.0.26100 annotates the fourth parameter of SetThreadpoolTimer, a plain DWORD, as
+   _In_opt_, which /analyze reports as C6553 at every call. This file has no SAL annotations of its
+   own, so the check has nothing else to find here. */
+#pragma warning(disable : 6553)
+#endif
+#include <windows.h>
+#include <dpapi.h>
+#if defined(_DEBUG) && !defined(__SANITIZE_ADDRESS__)
+#define _CRTDBG_MAP_ALLOC
+#include <stdlib.h>
+#include <crtdbg.h>
+#else
+#include <stdlib.h>
+#endif
+#include <stdarg.h>
+#include <stdio.h>
+#include <wchar.h>
+#include <string.h>
+#include "fsplugin.h"
+#include "config.h"
+#include "rclone_cli.h"
+#include "log.h"
+#include "version.h"
+
+/* Longest configuration password, in characters with its NUL (a whole number of CryptProtectMemory blocks) */
+#define SESSION_MAX_PASSWORD  512
+#define SESSION_SLOTS         8
+#define MAX_PASSWORD_ATTEMPTS 3
+/*
+ * Virtual file in the plugin root, listed only while passwords are cached and named after their
+ * number ("<wastebasket> Forget 2 Passwords"): Enter on it (FsExecuteFileW "open") wipes them all
+ * and has Total Commander re-read the root.
+ * Any root name starting with FORGET_ENTRY_PREFIX is the command (the count may have changed since
+ * the listing). The wastebasket emoji (U+1F5D1) keeps it apart from the configuration folders.
+ */
+#define FORGET_ENTRY_PREFIX L"\U0001F5D1 Forget "
+#define WFX_RCLONE_TIMEOUT_MS (30u * 60u * 1000u) /* Safety net if a hung command is never aborted */
+#define VERSION_TIMEOUT_MS    (60u * 1000u)       /* `rclone version` reads no configuration */
+
+/* Host callbacks supplied by Total Commander in FsInitW */
+static int            g_PluginNr     = 0;
+static tProgressProcW g_ProgressProc = NULL;
+static tLogProcW      g_LogProc      = NULL;
+static tRequestProcW  g_RequestProc  = NULL;
+
+/* Total Commander's connection log (see connection_announce) */
+static volatile LONG g_ConnectionLogOn = FALSE; /* [Settings] ConnectionLog, applied by load_config */
+static volatile LONG g_Connected       = FALSE; /* The connection was announced and not disconnected */
+static void conn_log(BOOL deferred, const WCHAR* alias, const WCHAR* format, ...);
+static void listing_cache_forget(const WCHAR* alias);
+static void listing_cache_clear(void);
+
+/*
+ * In-memory password sessions: the password typed in for an encrypted rclone configuration, one
+ * slot per configuration alias. Guarded by an SRW lock because Total Commander may call into the
+ * plugin from background threads. Slots are wiped on a refused password, FsInitW, FsDisconnectW,
+ * DLL unload, PasswordTimeoutSeconds expiry and the forget entry; the least recently cached one
+ * makes room when all slots are taken. SRWLOCK_INIT keeps the lock usable even if DllMain never ran
+ * (unit tests).
+ *
+ * The table lives in its own pages, allocated on first use:
+ *  - VirtualLock keeps them out of the page file;
+ *  - WerRegisterExcludedMemoryBlock (Windows 10+, looked up at run time) leaves them out of
+ *    Windows Error Reporting crash dumps;
+ *  - every cached password is encrypted with CryptProtectMemory(CRYPTPROTECTMEMORY_SAME_PROCESS),
+ *    whose key never appears in the process, so a memory dump, the hibernation file or a page that
+ *    escaped the lock holds ciphertext only. A password is decrypted into a stack buffer just for
+ *    the rclone call and wiped right after it.
+ * If encryption fails, the password is not cached at all (the user is asked again next time).
+ *
+ * A configuration with a PasswordCommand is never prompted for: rclone runs the command itself.
+ */
+typedef struct {
+    BOOL  used;
+    WCHAR alias[MAX_PATH];
+    WCHAR password[SESSION_MAX_PASSWORD]; /* CryptProtectMemory ciphertext, never plaintext */
+    ULONGLONG cached_at;                  /* GetTickCount64() when rclone first accepted it (last used) */
+    ULONGLONG generation;                 /* Unique per session_put: tells a replaced password apart */
+} SessionSlot;
+
+_Static_assert(sizeof(((SessionSlot*)0)->password) % CRYPTPROTECTMEMORY_BLOCK_SIZE == 0,
+               "CryptProtectMemory works on whole blocks");
+
+typedef HRESULT (WINAPI *PFN_WerRegisterExcludedMemoryBlock)(const void*, DWORD);
+typedef HRESULT (WINAPI *PFN_WerUnregisterExcludedMemoryBlock)(const void*);
+
+static SessionSlot* g_Sessions           = NULL; /* SESSION_SLOTS slots in locked pages, or NULL */
+static SIZE_T       g_SessionBytes       = 0;
+static BOOL         g_SessionLocked      = FALSE; /* VirtualLock succeeded */
+static BOOL         g_SessionWerExcluded = FALSE;
+static ULONGLONG    g_SessionGeneration  = 0;
+static volatile LONG g_ForgetCount       = 0; /* Bumped when every password is forgotten */
+static SRWLOCK      g_SessionLock        = SRWLOCK_INIT;
+
+/*
+ * [Settings] PasswordTimeoutSeconds: a cached password is wiped this long after rclone first
+ * accepted it (0 = keep until Total Commander exits); with PasswordTimeoutResetOnUse=yes, every
+ * operation rclone completes with the cached password starts the interval again instead. A
+ * thread-pool timer fires at the next expiry, so a password does not outlive its timeout while
+ * Total Commander sits idle for days. GetTickCount64 keeps counting during sleep and hibernation.
+ */
+static ULONGLONG    g_PasswordTimeoutMs   = CONFIG_DEFAULT_PASSWORD_TIMEOUT_S * 1000ull;
+static BOOL         g_PasswordResetOnUse  = FALSE; /* [Settings] PasswordTimeoutResetOnUse */
+static PTP_TIMER    g_SessionTimer        = NULL;
+static BOOL         g_SessionShuttingDown = FALSE; /* DLL unload: never create the timer again */
+
+/* Allocates, locks and excludes the slot table from crash dumps; caller holds g_SessionLock */
+static BOOL session_table_locked(void) {
+    if (g_Sessions) return TRUE;
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    SIZE_T page  = si.dwPageSize ? si.dwPageSize : 4096;
+    SIZE_T bytes = (sizeof(SessionSlot) * SESSION_SLOTS + page - 1) / page * page;
+    SessionSlot* table = (SessionSlot*)VirtualAlloc(NULL, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!table) {
+        log_write(L"Password cache unavailable: VirtualAlloc failed (Windows error %lu)", GetLastError());
+        return FALSE;
+    }
+    g_SessionLocked = VirtualLock(table, bytes);
+    if (!g_SessionLocked) {
+        log_write(L"Password cache not locked in memory (Windows error %lu); passwords stay encrypted",
+                  GetLastError());
+    }
+    HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+    PFN_WerRegisterExcludedMemoryBlock reg =
+        kernel ? (PFN_WerRegisterExcludedMemoryBlock)(void*)GetProcAddress(kernel, "WerRegisterExcludedMemoryBlock")
+               : NULL;
+    g_SessionWerExcluded = reg && SUCCEEDED(reg(table, (DWORD)bytes));
+    g_Sessions     = table;
+    g_SessionBytes = bytes;
+    return TRUE;
+}
+
+/* Releases the slot table (DLL unload); caller holds g_SessionLock */
+static void session_table_release_locked(void) {
+    if (!g_Sessions) return;
+    SecureZeroMemory(g_Sessions, g_SessionBytes);
+    if (g_SessionWerExcluded) {
+        HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+        PFN_WerUnregisterExcludedMemoryBlock unreg =
+            kernel ? (PFN_WerUnregisterExcludedMemoryBlock)(void*)GetProcAddress(kernel, "WerUnregisterExcludedMemoryBlock")
+                   : NULL;
+        if (unreg) unreg(g_Sessions);
+    }
+    if (g_SessionLocked) VirtualUnlock(g_Sessions, g_SessionBytes);
+    VirtualFree(g_Sessions, 0, MEM_RELEASE);
+    g_Sessions           = NULL;
+    g_SessionBytes       = 0;
+    g_SessionLocked      = FALSE;
+    g_SessionWerExcluded = FALSE;
+}
+
+/*
+ * Wipes one slot and drops the listings read with its password: what was read with a password is
+ * not kept once the password is gone. Caller holds g_SessionLock.
+ */
+static void session_wipe_slot_locked(SessionSlot* slot) {
+    if (slot->used) listing_cache_forget(slot->alias);
+    SecureZeroMemory(slot, sizeof(*slot));
+}
+
+static void session_expire_locked(void);
+
+static VOID CALLBACK session_timer_callback(PTP_CALLBACK_INSTANCE instance, PVOID context, PTP_TIMER timer) {
+    (void)instance;
+    (void)context;
+    (void)timer;
+    AcquireSRWLockExclusive(&g_SessionLock);
+    session_expire_locked();
+    ReleaseSRWLockExclusive(&g_SessionLock);
+}
+
+/* Arms the expiry timer to fire in due_ms (0: stop it); caller holds g_SessionLock */
+static void session_arm_timer_locked(ULONGLONG due_ms) {
+    if (due_ms == 0) {
+        if (g_SessionTimer) SetThreadpoolTimer(g_SessionTimer, NULL, 0, 0);
+        return;
+    }
+    if (!g_SessionTimer) {
+        if (g_SessionShuttingDown) return;
+        g_SessionTimer = CreateThreadpoolTimer(session_timer_callback, NULL, NULL);
+        if (!g_SessionTimer) {
+            log_write(L"Password timeout timer unavailable (Windows error %lu); expiry is checked on use only",
+                      GetLastError());
+            return;
+        }
+    }
+    ULARGE_INTEGER due;
+    due.QuadPart = (ULONGLONG)(-(LONGLONG)((due_ms + 100) * 10000)); /* Relative, 100 ns units */
+    FILETIME ft;
+    ft.dwLowDateTime  = due.LowPart;
+    ft.dwHighDateTime = due.HighPart;
+    SetThreadpoolTimer(g_SessionTimer, &ft, 0, 1000);
+}
+
+/* Wipes the passwords whose timeout elapsed and re-arms the timer; caller holds g_SessionLock */
+static void session_expire_locked(void) {
+    if (!g_Sessions) return;
+    ULONGLONG now = GetTickCount64(), next_due = 0;
+    for (int i = 0; i < SESSION_SLOTS; ++i) {
+        SessionSlot* slot = &g_Sessions[i];
+        if (!slot->used || g_PasswordTimeoutMs == 0) continue;
+        ULONGLONG age = now - slot->cached_at;
+        if (age >= g_PasswordTimeoutMs) {
+            log_write(L"Cached password for '%ls' forgotten: PasswordTimeoutSeconds (%llu s) elapsed", slot->alias,
+                      g_PasswordTimeoutMs / 1000);
+            conn_log(TRUE, slot->alias, L"Password forgotten after PasswordTimeoutSeconds (%llu s)",
+                     g_PasswordTimeoutMs / 1000);
+            session_wipe_slot_locked(slot);
+            continue;
+        }
+        ULONGLONG left = g_PasswordTimeoutMs - age;
+        if (next_due == 0 || left < next_due) next_due = left;
+    }
+    session_arm_timer_locked(next_due);
+}
+
+/*
+ * Applies [Settings] PasswordTimeoutSeconds and PasswordTimeoutResetOnUse; a shorter timeout also
+ * applies to passwords already cached.
+ */
+static void apply_password_timeout(DWORD seconds, BOOL reset_on_use) {
+    AcquireSRWLockExclusive(&g_SessionLock);
+    g_PasswordResetOnUse = reset_on_use;
+    ULONGLONG ms = (ULONGLONG)seconds * 1000ull;
+    if (ms != g_PasswordTimeoutMs) {
+        g_PasswordTimeoutMs = ms;
+        session_expire_locked();
+    }
+    ReleaseSRWLockExclusive(&g_SessionLock);
+}
+
+static SessionSlot* session_find_locked(const WCHAR* alias) {
+    if (!g_Sessions) return NULL;
+    for (int i = 0; i < SESSION_SLOTS; ++i) {
+        if (g_Sessions[i].used && _wcsicmp(g_Sessions[i].alias, alias) == 0) {
+            return &g_Sessions[i];
+        }
+    }
+    return NULL;
+}
+
+/*
+ * Decrypts the password cached for `alias` into `out` (SESSION_MAX_PASSWORD characters; the caller
+ * wipes it) and returns its generation for session_touch/session_forget. FALSE if none is cached.
+ */
+static BOOL session_get(const WCHAR* alias, WCHAR* out, ULONGLONG* out_generation) {
+    BOOL found      = FALSE;
+    *out_generation = 0;
+    SecureZeroMemory(out, SESSION_MAX_PASSWORD * sizeof(WCHAR));
+    AcquireSRWLockExclusive(&g_SessionLock);
+    session_expire_locked();
+    SessionSlot* slot = session_find_locked(alias);
+    if (slot) {
+        memcpy(out, slot->password, sizeof(slot->password));
+        found = CryptUnprotectMemory(out, (DWORD)sizeof(slot->password), CRYPTPROTECTMEMORY_SAME_PROCESS);
+        if (!found) {
+            SecureZeroMemory(out, SESSION_MAX_PASSWORD * sizeof(WCHAR));
+            session_wipe_slot_locked(slot);
+        } else {
+            out[SESSION_MAX_PASSWORD - 1] = L'\0';
+            *out_generation               = slot->generation;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_SessionLock);
+    return found;
+}
+
+/*
+ * Stores (or replaces) the password rclone accepted for `alias`; the least recently cached slot
+ * makes room if needed. FALSE when it could not be kept.
+ */
+static BOOL session_put(const WCHAR* alias, const WCHAR* password) {
+    AcquireSRWLockExclusive(&g_SessionLock);
+    if (!session_table_locked()) {
+        ReleaseSRWLockExclusive(&g_SessionLock);
+        return FALSE;
+    }
+    SessionSlot* slot = session_find_locked(alias);
+    for (int i = 0; !slot && i < SESSION_SLOTS; ++i) {
+        if (!g_Sessions[i].used) slot = &g_Sessions[i];
+    }
+    if (!slot) {
+        slot = &g_Sessions[0];
+        for (int i = 1; i < SESSION_SLOTS; ++i) {
+            const SessionSlot* s = &g_Sessions[i];
+            if (s->cached_at < slot->cached_at ||
+                (s->cached_at == slot->cached_at && s->generation < slot->generation)) { /* Same tick */
+                slot = &g_Sessions[i];
+            }
+        }
+    }
+    if (slot->used && _wcsicmp(slot->alias, alias) != 0) {
+        conn_log(TRUE, slot->alias, L"Password forgotten to make room for another configuration's (%d are "
+                                    L"remembered at most)", SESSION_SLOTS);
+        session_wipe_slot_locked(slot);
+    }
+    SecureZeroMemory(slot, sizeof(*slot));
+    slot->used       = TRUE;
+    slot->generation = ++g_SessionGeneration;
+    wcsncpy_s(slot->alias, MAX_PATH, alias, _TRUNCATE);
+    slot->cached_at = GetTickCount64();
+    wcsncpy_s(slot->password, SESSION_MAX_PASSWORD, password, _TRUNCATE);
+    BOOL kept = CryptProtectMemory(slot->password, (DWORD)sizeof(slot->password), CRYPTPROTECTMEMORY_SAME_PROCESS);
+    if (!kept) {
+        DWORD err = GetLastError();
+        SecureZeroMemory(slot, sizeof(*slot)); /* Never keep a plaintext password */
+        listing_cache_forget(alias);           /* Nor what was read with it */
+        log_write(L"Password for '%ls' not cached: CryptProtectMemory failed (Windows error %lu)", alias, err);
+    }
+    session_expire_locked(); /* Arms the timer for this password's expiry */
+    ReleaseSRWLockExclusive(&g_SessionLock);
+    return kept;
+}
+
+/* TRUE while a password is cached for `alias` */
+static BOOL session_exists(const WCHAR* alias) {
+    AcquireSRWLockExclusive(&g_SessionLock);
+    session_expire_locked();
+    BOOL found = session_find_locked(alias) != NULL;
+    ReleaseSRWLockExclusive(&g_SessionLock);
+    return found;
+}
+
+/*
+ * PasswordTimeoutResetOnUse: rclone completed an operation with the cached password of `alias`
+ * (generation from session_get; a password replaced meanwhile is left alone)
+ */
+static void session_touch(const WCHAR* alias, ULONGLONG generation) {
+    AcquireSRWLockExclusive(&g_SessionLock);
+    SessionSlot* slot = g_PasswordResetOnUse ? session_find_locked(alias) : NULL;
+    if (slot && slot->generation == generation) {
+        slot->cached_at = GetTickCount64();
+        session_expire_locked(); /* Re-arms the timer for the later expiry */
+    }
+    ReleaseSRWLockExclusive(&g_SessionLock);
+}
+
+/*
+ * Wipes the cached password of one configuration that rclone refused (or no longer needs), unless
+ * another thread has replaced it with a verified one since session_get returned `generation`
+ */
+static void session_forget(const WCHAR* alias, ULONGLONG generation) {
+    AcquireSRWLockExclusive(&g_SessionLock);
+    SessionSlot* slot = session_find_locked(alias);
+    if (slot && slot->generation == generation) session_wipe_slot_locked(slot);
+    ReleaseSRWLockExclusive(&g_SessionLock);
+}
+
+/* Number of configurations with a password cached */
+static unsigned cached_password_count(void) {
+    unsigned n = 0;
+    AcquireSRWLockExclusive(&g_SessionLock);
+    session_expire_locked();
+    for (int i = 0; g_Sessions && i < SESSION_SLOTS; ++i) {
+        if (g_Sessions[i].used) n++;
+    }
+    ReleaseSRWLockExclusive(&g_SessionLock);
+    return n;
+}
+
+/* Wipes every cached password from RAM, and every cached listing */
+static void clear_password_session(void) {
+    AcquireSRWLockExclusive(&g_SessionLock);
+    InterlockedIncrement(&g_ForgetCount); /* A password typed before is not cached when proven after */
+    if (g_Sessions) SecureZeroMemory(g_Sessions, sizeof(SessionSlot) * SESSION_SLOTS);
+    listing_cache_clear();
+    session_arm_timer_locked(0);
+    ReleaseSRWLockExclusive(&g_SessionLock);
+}
+
+/*
+ * Wipes and frees the password table (DLL unload). On FreeLibrary the expiry timer is stopped and
+ * pending callbacks are cancelled or waited for, outside g_SessionLock (a running callback needs
+ * it), before the code they would run is unmapped.
+ *
+ * At process exit Windows has already terminated every other thread, possibly one holding
+ * g_SessionLock (an SRW lock has no owner to release it), so the lock is never waited for there:
+ * the table holds ciphertext only and goes with the process; it is wiped if the lock is free.
+ */
+static void release_password_session(BOOL process_exit) {
+    if (process_exit) {
+        if (TryAcquireSRWLockExclusive(&g_SessionLock)) {
+            if (g_Sessions) SecureZeroMemory(g_Sessions, g_SessionBytes);
+            ReleaseSRWLockExclusive(&g_SessionLock);
+        }
+        return;
+    }
+
+    AcquireSRWLockExclusive(&g_SessionLock);
+    g_SessionShuttingDown = TRUE;
+    PTP_TIMER timer       = g_SessionTimer;
+    g_SessionTimer        = NULL;
+    if (timer) SetThreadpoolTimer(timer, NULL, 0, 0);
+    ReleaseSRWLockExclusive(&g_SessionLock);
+
+    if (timer) {
+        WaitForThreadpoolTimerCallbacks(timer, TRUE);
+        CloseThreadpoolTimer(timer);
+    }
+
+    AcquireSRWLockExclusive(&g_SessionLock);
+    session_table_release_locked();
+    listing_cache_clear();
+    ReleaseSRWLockExclusive(&g_SessionLock);
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Listing cache                                                                              */
+/* ------------------------------------------------------------------------------------------ */
+
+/*
+ * The folders listed last, for [Settings] ListingCacheSeconds:
+ * - FsFindFirstW shows a folder entered again from here, without running rclone (a remote such
+ *   as S3 may need a request per file to list a folder). Listing the same folder twice in a row
+ *   is how Total Commander refreshes it (Ctrl+R, F2): that always runs rclone, so a refresh is
+ *   never served from memory (see g_LastListed).
+ * - Copying a file (FsGetFileW) knows from it that the name is a file - `rclone cat` of a folder
+ *   would write every file below it into one - without asking rclone again; older entries, and
+ *   every file not listed in a cached folder, are asked about with `rclone lsjson --stat`.
+ * An entry belongs to the configuration file it was read from, so an alias the INI points
+ * elsewhere does not show it. Entries of a configuration go with its password; FsDisconnectW and
+ * the forget entry drop all. Folders with many entries are not kept, so the cache stays small.
+ */
+#define LISTING_CACHE_FOLDERS     16
+#define LISTING_CACHE_MAX_ENTRIES 20000u /* A larger folder is not cached */
+
+typedef struct {
+    WCHAR* folder;           /* Heap: "\<alias>\<remote>[\...]", as Total Commander names it */
+    WCHAR* config_path;      /* Heap: the alias's configuration file when it was read ("" for rclone's own) */
+    WIN32_FIND_DATAW* items; /* Heap */
+    size_t count;
+    ULONGLONG listed_at;     /* GetTickCount64() */
+} CachedFolder;
+
+static CachedFolder g_ListingCache[LISTING_CACHE_FOLDERS];
+static SRWLOCK      g_ListingLock      = SRWLOCK_INIT;
+static ULONGLONG    g_ListingCacheMs   = CONFIG_DEFAULT_LISTING_CACHE_S * 1000ull;
+static ULONGLONG    g_ListingGeneration = 0; /* Grows with every forget: a listing read before is not stored */
+static WCHAR*       g_LastListed        = NULL; /* Heap: the path FsFindFirstW was asked for last */
+
+static void cached_folder_free(CachedFolder* f) {
+    free(f->folder);
+    free(f->config_path);
+    free(f->items);
+    memset(f, 0, sizeof(*f));
+}
+
+/* TRUE when `folder` ("\<alias>..." ) lies in configuration `alias` */
+static BOOL folder_in_alias(const WCHAR* folder, const WCHAR* alias) {
+    size_t n = wcslen(alias);
+    return folder[0] == L'\\' && _wcsnicmp(folder + 1, alias, n) == 0 && (folder[n + 1] == L'\\' || folder[n + 1] == L'\0');
+}
+
+static void listing_cache_forget(const WCHAR* alias) {
+    AcquireSRWLockExclusive(&g_ListingLock);
+    g_ListingGeneration++;
+    for (int i = 0; i < LISTING_CACHE_FOLDERS; ++i) {
+        if (g_ListingCache[i].folder && folder_in_alias(g_ListingCache[i].folder, alias)) {
+            cached_folder_free(&g_ListingCache[i]);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_ListingLock);
+}
+
+static void listing_cache_clear(void) {
+    AcquireSRWLockExclusive(&g_ListingLock);
+    g_ListingGeneration++;
+    for (int i = 0; i < LISTING_CACHE_FOLDERS; ++i) cached_folder_free(&g_ListingCache[i]);
+    free(g_LastListed);
+    g_LastListed = NULL;
+    ReleaseSRWLockExclusive(&g_ListingLock);
+}
+
+static ULONGLONG listing_cache_generation(void) {
+    AcquireSRWLockShared(&g_ListingLock);
+    ULONGLONG g = g_ListingGeneration;
+    ReleaseSRWLockShared(&g_ListingLock);
+    return g;
+}
+
+/* A heap copy of `folder` without trailing separators (how the cache names folders); NULL without memory */
+static WCHAR* dup_folder_name(const WCHAR* folder) {
+    size_t len = wcslen(folder);
+    while (len > 1 && folder[len - 1] == L'\\') len--;
+    WCHAR* name = (WCHAR*)malloc((len + 1) * sizeof(WCHAR));
+    if (!name) return NULL;
+    wmemcpy(name, folder, len);
+    name[len] = L'\0';
+    return name;
+}
+
+/*
+ * Keeps a copy of a folder's listing read from `config_path` (trailing separators of `folder`
+ * dropped, compared exactly as the lookups do), unless a password or listing was forgotten since
+ * `generation`
+ */
+static void listing_cache_put(const WCHAR* folder, const WCHAR* config_path, const WIN32_FIND_DATAW* items, size_t count,
+                              ULONGLONG generation) {
+    if (g_ListingCacheMs == 0 || count > LISTING_CACHE_MAX_ENTRIES) return;
+    WCHAR* name            = dup_folder_name(folder);
+    WCHAR* conf            = _wcsdup(config_path);
+    WIN32_FIND_DATAW* copy = (WIN32_FIND_DATAW*)malloc((count ? count : 1) * sizeof(WIN32_FIND_DATAW));
+    if (!name || !conf || !copy) {
+        free(name);
+        free(conf);
+        free(copy);
+        return;
+    }
+    if (count) memcpy(copy, items, count * sizeof(WIN32_FIND_DATAW));
+
+    AcquireSRWLockExclusive(&g_ListingLock);
+    if (generation != g_ListingGeneration) {
+        ReleaseSRWLockExclusive(&g_ListingLock);
+        free(name);
+        free(conf);
+        free(copy);
+        return;
+    }
+    CachedFolder* slot = NULL;
+    for (int i = 0; i < LISTING_CACHE_FOLDERS && !slot; ++i) {
+        if (g_ListingCache[i].folder && wcscmp(g_ListingCache[i].folder, name) == 0) slot = &g_ListingCache[i];
+    }
+    for (int i = 0; i < LISTING_CACHE_FOLDERS && !slot; ++i) {
+        if (!g_ListingCache[i].folder) slot = &g_ListingCache[i];
+    }
+    if (!slot) { /* The oldest makes room */
+        slot = &g_ListingCache[0];
+        for (int i = 1; i < LISTING_CACHE_FOLDERS; ++i) {
+            if (g_ListingCache[i].listed_at < slot->listed_at) slot = &g_ListingCache[i];
+        }
+    }
+    cached_folder_free(slot);
+    slot->folder      = name;
+    slot->config_path = conf;
+    slot->items       = copy;
+    slot->count     = count;
+    slot->listed_at = GetTickCount64();
+    ReleaseSRWLockExclusive(&g_ListingLock);
+}
+
+/*
+ * The entry `name` of the cached listing of `folder` into *out, while the listing is fresh. Names
+ * and folders compare exactly: on most remotes "a.txt" and "A.txt" are two files.
+ */
+static BOOL listing_cache_find(const WCHAR* folder, const WCHAR* config_path, const WCHAR* name, WIN32_FIND_DATAW* out) {
+    BOOL found = FALSE;
+    AcquireSRWLockShared(&g_ListingLock);
+    ULONGLONG now = GetTickCount64();
+    for (int i = 0; i < LISTING_CACHE_FOLDERS && !found; ++i) {
+        const CachedFolder* f = &g_ListingCache[i];
+        if (!f->folder || wcscmp(f->folder, folder) != 0 || now - f->listed_at >= g_ListingCacheMs) continue;
+        if (wcscmp(f->config_path, config_path) != 0) break;
+        for (size_t k = 0; k < f->count; ++k) {
+            if (wcscmp(f->items[k].cFileName, name) == 0) {
+                *out  = f->items[k];
+                found = TRUE;
+                break;
+            }
+        }
+        break; /* A folder is cached once */
+    }
+    ReleaseSRWLockShared(&g_ListingLock);
+    return found;
+}
+
+/*
+ * Records that FsFindFirstW was asked for `path` and tells whether it was asked for the same path
+ * just before: Total Commander's way to refresh a folder (Ctrl+R, F2), which it does not announce
+ * otherwise. With two panels in the plugin, a refresh right after the other panel was read counts
+ * as entering the folder; a second Ctrl+R then reads it.
+ */
+static BOOL note_listed_again(const WCHAR* path) {
+    WCHAR* name = dup_folder_name(path);
+    AcquireSRWLockExclusive(&g_ListingLock);
+    BOOL again = name && g_LastListed && wcscmp(g_LastListed, name) == 0;
+    free(g_LastListed);
+    g_LastListed = name;
+    ReleaseSRWLockExclusive(&g_ListingLock);
+    return again;
+}
+
+/*
+ * A copy of the fresh cached listing of `folder` read from `config_path` (*out_items heap, freed by
+ * the caller; NULL when empty) and its age; FALSE when there is none
+ */
+static BOOL listing_cache_take(const WCHAR* folder, const WCHAR* config_path, WIN32_FIND_DATAW** out_items,
+                               size_t* out_count, ULONGLONG* out_age_ms) {
+    *out_items = NULL;
+    *out_count = 0;
+    WCHAR* name = dup_folder_name(folder);
+    if (!name) return FALSE;
+    BOOL found = FALSE;
+    AcquireSRWLockShared(&g_ListingLock);
+    ULONGLONG now = GetTickCount64();
+    for (int i = 0; i < LISTING_CACHE_FOLDERS; ++i) {
+        const CachedFolder* f = &g_ListingCache[i];
+        if (!f->folder || wcscmp(f->folder, name) != 0) continue;
+        if (now - f->listed_at < g_ListingCacheMs && wcscmp(f->config_path, config_path) == 0) {
+            WIN32_FIND_DATAW* copy = f->count ? (WIN32_FIND_DATAW*)malloc(f->count * sizeof(WIN32_FIND_DATAW)) : NULL;
+            if (copy || f->count == 0) {
+                if (copy) memcpy(copy, f->items, f->count * sizeof(WIN32_FIND_DATAW));
+                *out_items  = copy;
+                *out_count  = f->count;
+                *out_age_ms = now - f->listed_at;
+                found       = TRUE;
+            }
+        }
+        break; /* A folder is cached once */
+    }
+    ReleaseSRWLockShared(&g_ListingLock);
+    free(name);
+    return found;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Connection log                                                                             */
+/* ------------------------------------------------------------------------------------------ */
+
+/*
+ * Total Commander's connection log ([Settings] ConnectionLog, on unless "no"). When a
+ * configuration is first used, before its password is asked for (as an FTP plugin announces a
+ * connection when it starts connecting, so that the log shows how it went), the plugin announces
+ * one connection for all its configurations (LogProc MSGTYPE_CONNECT, "CONNECT \\", the WFX SDK's
+ * root "for a single possible connection"): Total Commander then shows its FTP connections toolbar
+ * with a log window, where passwords accepted, refused and forgotten, folders read by rclone and
+ * files copied (MSGTYPE_TRANSFERCOMPLETE) are reported (MSGTYPE_DETAILS), and a Disconnect button,
+ * which calls FsDisconnectW.
+ *
+ * Only Total Commander can end a connection, one per click of Disconnect, each time switching the
+ * panel back to where it was before; logging MSGTYPE_DISCONNECT alone changes nothing. A single
+ * connection therefore needs one click, whatever the number of configurations in use, and it is
+ * announced only once until FsDisconnectW or FsInitW: a password that times out, and the forget
+ * entry, leave it listed, and the next use of a configuration reuses it.
+ *
+ * LogProc is never called with a lock of the plugin held, nor from the password timer, whose
+ * callbacks DLL unload waits for: such lines go through a thread-pool worker (conn_log deferred).
+ */
+
+/* Announces the connection unless ConnectionLog is off or it already is announced */
+static void connection_announce(void) {
+    if (!InterlockedCompareExchange(&g_ConnectionLogOn, 0, 0) || !g_LogProc) return;
+    if (InterlockedExchange(&g_Connected, TRUE)) return;
+    WCHAR text[] = L"CONNECT \\";
+    g_LogProc(g_PluginNr, MSGTYPE_CONNECT, text);
+}
+
+/* A line in the connection log, while there is one */
+static void report_status(const WCHAR* text) {
+    tLogProcW log_proc = g_LogProc;
+    if (log_proc && InterlockedCompareExchange(&g_Connected, 0, 0)) log_proc(g_PluginNr, MSGTYPE_DETAILS, (WCHAR*)text);
+}
+
+/* Logs a deferred line (heap copy) on a thread-pool worker, holding a reference to this DLL meanwhile */
+static VOID CALLBACK report_worker(PTP_CALLBACK_INSTANCE instance, PVOID context) {
+    WCHAR* text = (WCHAR*)context;
+    report_status(text);
+    free(text);
+    HMODULE self = NULL;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR)(const void*)&g_SessionLock, &self)) {
+        FreeLibraryWhenCallbackReturns(instance, self); /* The reference report_async() took */
+    }
+}
+
+static void report_async(const WCHAR* text) {
+    size_t len  = wcslen(text) + 1;
+    WCHAR* copy = (WCHAR*)malloc(len * sizeof(WCHAR));
+    if (!copy) return;
+    wcscpy_s(copy, len, text);
+    HMODULE self = NULL;
+    /* Without a reference the DLL could be unmapped under the worker (being unloaded) */
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)(const void*)&g_SessionLock, &self)) {
+        free(copy);
+        return;
+    }
+    if (!TrySubmitThreadpoolCallback(report_worker, copy, NULL)) {
+        FreeLibrary(self);
+        free(copy);
+    }
+}
+
+/*
+ * "[<alias>] <message>" in the connection log, while there is one. `deferred` for callers holding
+ * a lock or running in the password timer: a thread-pool worker logs it for them.
+ */
+static void conn_log(BOOL deferred, const WCHAR* alias, const WCHAR* format, ...) {
+    if (!InterlockedCompareExchange(&g_Connected, 0, 0) || !g_LogProc) return;
+    /* Deferred lines come with the session lock held; during DLL unload no worker is started for them */
+    if (deferred && g_SessionShuttingDown) return;
+    WCHAR text[1024];
+    int n = _snwprintf_s(text, _countof(text), _TRUNCATE, L"[%ls] ", alias);
+    if (n < 0) return;
+    va_list args;
+    va_start(args, format);
+    _vsnwprintf_s(text + n, _countof(text) - (size_t)n, _TRUNCATE, format, args);
+    va_end(args);
+    if (deferred) {
+        report_async(text);
+    } else {
+        report_status(text);
+    }
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Configuration and messages                                                                 */
+/* ------------------------------------------------------------------------------------------ */
+
+/* TRUE for a root entry name that is the forget command (also used to reserve such aliases) */
+static BOOL is_forget_entry_name(const WCHAR* name) {
+    return name && _wcsnicmp(name, FORGET_ENTRY_PREFIX, wcslen(FORGET_ENTRY_PREFIX)) == 0;
+}
+
+/* config_load() plus the settings the plugin applies globally */
+static BOOL load_config(PluginConfig* cfg) {
+    BOOL ok = config_load(cfg);
+    apply_password_timeout(cfg->password_timeout_s, cfg->password_timeout_reset_on_use);
+    AcquireSRWLockExclusive(&g_ListingLock);
+    g_ListingCacheMs = (ULONGLONG)cfg->listing_cache_s * 1000ull;
+    ReleaseSRWLockExclusive(&g_ListingLock);
+    InterlockedExchange(&g_ConnectionLogOn, cfg->connection_log);
+    return ok;
+}
+
+/* The Network Neighborhood root name: [Settings] RootName, or CONFIG_DEFAULT_ROOT_NAME */
+static void load_root_name(WCHAR* out, size_t capacity) {
+    PluginConfig cfg;
+    load_config(&cfg);
+    wcsncpy_s(out, capacity, cfg.root_name, _TRUNCATE);
+    config_free(&cfg);
+}
+
+/* `name` in the ANSI code page into `ansi`; FALSE when it cannot hold every character (FsGetDefRootName is char*) */
+static BOOL root_name_to_ansi(const WCHAR* name, char* ansi, int capacity) {
+    BOOL lossy    = FALSE;
+    BOOL utf8_acp = (GetACP() == CP_UTF8); /* lpUsedDefaultChar must be NULL for CP_UTF8 */
+    int n = WideCharToMultiByte(CP_ACP, utf8_acp ? 0 : WC_NO_BEST_FIT_CHARS, name, -1, ansi, capacity, NULL,
+                                utf8_acp ? NULL : &lossy);
+    return n > 0 && !lossy;
+}
+
+/* Logs an important error and displays an OK message dialog in Total Commander */
+static void report_plugin_error(const WCHAR* alias, const WCHAR* detail) {
+    WCHAR msg[1024];
+    const WCHAR* text = (detail && detail[0] != L'\0') ? detail : L"rclone failed.";
+    if (alias && alias[0] != L'\0') {
+        _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"[%ls] %ls", alias, text);
+    } else {
+        wcsncpy_s(msg, _countof(msg), text, _TRUNCATE);
+    }
+    log_write(L"Error shown to the user: %ls", msg);
+    if (g_LogProc) g_LogProc(g_PluginNr, MSGTYPE_IMPORTANTERROR, msg);
+    if (g_RequestProc) {
+        WCHAR unused[4] = {0};
+        WCHAR title[MAX_PATH];
+        load_root_name(title, _countof(title));
+        g_RequestProc(g_PluginNr, RT_MsgOK, title, msg, unused, _countof(unused));
+    }
+}
+
+/* Upper bound of rclone_describe_password() text (a few short phrases) */
+#define PASSWORD_HINT_CHARS 384
+
+/*
+ * Asks for the password of the encrypted rclone configuration `alias` via Total Commander's
+ * RequestProcW. `wrong_hint` is the rclone_describe_password() text of the password rclone just
+ * refused (NULL or empty: none), shown so a stray space or line break can be spotted in a masked
+ * field. FALSE when the dialog is cancelled or nothing is entered. Of the password only its length
+ * is logged.
+ */
+static BOOL prompt_config_password(const WCHAR* alias, BOOL is_retry, const WCHAR* wrong_hint, WCHAR* out_pwd,
+                                   size_t cap) {
+    if (!g_RequestProc || !alias || alias[0] == L'\0' || cap == 0) return FALSE;
+
+    WCHAR prompt_text[MAX_PATH + PASSWORD_HINT_CHARS + 128];
+    if (is_retry && wrong_hint && wrong_hint[0] != L'\0') {
+        _snwprintf_s(prompt_text, _countof(prompt_text), _TRUNCATE,
+                     L"Wrong password. Note: the password you entered %ls. Enter the password of the rclone "
+                     L"configuration '%ls':",
+                     wrong_hint, alias);
+    } else {
+        _snwprintf_s(prompt_text, _countof(prompt_text), _TRUNCATE,
+                     is_retry ? L"Wrong password. Enter the password of the rclone configuration '%ls':"
+                              : L"The rclone configuration '%ls' is encrypted. Enter its password:",
+                     alias);
+    }
+
+    /*
+     * The alias in the window title lets password managers that pick an entry by the title of the
+     * active window (KeePassXC Auto-Type, KeePass) offer the right password
+     */
+    WCHAR title[MAX_PATH + 64];
+    _snwprintf_s(title, _countof(title), _TRUNCATE, L"%ls - rclone config password", alias);
+
+    out_pwd[0] = L'\0'; /* RequestProc shows ReturnedText as the default value */
+    BOOL accepted = g_RequestProc(g_PluginNr, RT_Password, title, prompt_text, out_pwd, (int)cap);
+    out_pwd[cap - 1] = L'\0';
+    if (!accepted || out_pwd[0] == L'\0') {
+        log_write(L"Password prompt for '%ls'%ls: %ls", alias, is_retry ? L" (retry)" : L"",
+                  accepted ? L"empty password, treated as cancel" : L"cancelled");
+        SecureZeroMemory(out_pwd, cap * sizeof(WCHAR));
+        return FALSE;
+    }
+    WCHAR hint[PASSWORD_HINT_CHARS];
+    BOOL odd = rclone_describe_password(out_pwd, hint, _countof(hint));
+    log_write(L"Password prompt for '%ls'%ls: %u characters entered%ls%ls", alias, is_retry ? L" (retry)" : L"",
+              (unsigned)wcslen(out_pwd), odd ? L"; the password " : L"", odd ? hint : L"");
+    return TRUE;
+}
+
+/* What the cancellation poll knows: the path shown in Total Commander's progress dialog */
+typedef struct {
+    const WCHAR* virtual_path;
+    const WCHAR* alias;
+} WfxCancelContext;
+
+/*
+ * Polled every ~100 ms while rclone runs; returns TRUE if the user pressed ESC in Total Commander.
+ * Total Commander ignores ProgressProc calls during the first 5 seconds of a directory change and
+ * only then shows a progress dialog, so fast listings never flicker. 0 % = indeterminate.
+ */
+static BOOL wfx_cancel_callback(void* user_data) {
+    if (!g_ProgressProc) return FALSE;
+    const WfxCancelContext* ctx = (const WfxCancelContext*)user_data;
+    WCHAR* src = (ctx && ctx->virtual_path) ? (WCHAR*)ctx->virtual_path : L"\\";
+    WCHAR* dst = (ctx && ctx->alias) ? (WCHAR*)ctx->alias : L"";
+    return g_ProgressProc(g_PluginNr, src, dst, 0) != 0;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Paths                                                                                      */
+/* ------------------------------------------------------------------------------------------ */
+
+typedef enum {
+    WFX_PATH_ROOT = 0, /* "\" -> the configurations */
+    WFX_PATH_CONFIG,   /* "\<alias>" -> the remotes of a configuration */
+    WFX_PATH_REMOTE,   /* "\<alias>\<remote>[\...]" -> a folder or file on a remote */
+    WFX_PATH_INVALID
+} WfxPathLevel;
+
+typedef struct {
+    WfxPathLevel level;
+    WCHAR alias[MAX_PATH];
+    WCHAR remote[MAX_PATH];
+    const WCHAR* subpath; /* Below the remote: L"" or "\..." (points into the caller's path) */
+} WfxParsedPath;
+
+/* Copies the next component of *p (skipping separators) into out; FALSE when there is none or it is too long */
+static BOOL next_component(const WCHAR** p, WCHAR* out, size_t cap) {
+    const WCHAR* s = *p;
+    while (*s == L'\\') s++;
+    const WCHAR* start = s;
+    while (*s != L'\0' && *s != L'\\') s++;
+    size_t len = (size_t)(s - start);
+    if (len == 0 || len >= cap) return FALSE;
+    wmemcpy(out, start, len);
+    out[len] = L'\0';
+    *p       = s;
+    return TRUE;
+}
+
+static BOOL parse_wfx_path(const WCHAR* path, WfxParsedPath* out) {
+    memset(out, 0, sizeof(*out));
+    out->level   = WFX_PATH_INVALID;
+    out->subpath = L"";
+    if (!path) return FALSE;
+    const WCHAR* p = path;
+    while (*p == L'\\') p++;
+    if (*p == L'\0') {
+        out->level = WFX_PATH_ROOT;
+        return TRUE;
+    }
+    if (!next_component(&p, out->alias, MAX_PATH)) return FALSE;
+    while (*p == L'\\') p++;
+    if (*p == L'\0') {
+        out->level = WFX_PATH_CONFIG;
+        return TRUE;
+    }
+    if (!next_component(&p, out->remote, MAX_PATH)) return FALSE;
+    out->subpath = p; /* L"" or the separator before the next component */
+    out->level   = WFX_PATH_REMOTE;
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Running rclone with the configuration password                                             */
+/* ------------------------------------------------------------------------------------------ */
+
+/* Maps an RcloneResult failure to a Win32 error code and tells the user if needed */
+static void handle_rclone_failure(RcloneResult res, const WCHAR* alias, const WCHAR* err_msg) {
+    const WCHAR* msg = (err_msg && err_msg[0] != L'\0') ? err_msg : NULL;
+    switch (res) {
+        case RCLONE_ERR_PATH_NOT_FOUND:
+            SetLastError(ERROR_PATH_NOT_FOUND);
+            break;
+        case RCLONE_ERR_CANCELLED:
+            SetLastError(ERROR_CANCELLED);
+            break;
+        case RCLONE_ERR_OUT_OF_MEMORY:
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            break;
+        case RCLONE_ERR_INVALID_ARG:
+            SetLastError(ERROR_INVALID_NAME);
+            break;
+        case RCLONE_ERR_WRONG_PASSWORD:
+            report_plugin_error(alias, msg ? msg : L"Wrong configuration password.");
+            SetLastError(ERROR_ACCESS_DENIED);
+            break;
+        case RCLONE_ERR_PASSWORD_NEEDED:
+            report_plugin_error(alias, L"The rclone configuration is encrypted and no password was given.");
+            SetLastError(ERROR_ACCESS_DENIED);
+            break;
+        case RCLONE_ERR_SPAWN_FAILED:
+            report_plugin_error(alias, msg ? msg : L"rclone.exe could not be started.");
+            SetLastError(ERROR_FILE_NOT_FOUND);
+            break;
+        case RCLONE_ERR_TIMEOUT:
+            report_plugin_error(alias, L"rclone did not finish in time.");
+            SetLastError(ERROR_TIMEOUT);
+            break;
+        case RCLONE_ERR_JSON_PARSE:
+            report_plugin_error(alias, L"rclone printed something the plugin does not understand.");
+            SetLastError(ERROR_GEN_FAILURE);
+            break;
+        default:
+            report_plugin_error(alias, msg);
+            SetLastError(ERROR_GEN_FAILURE);
+            break;
+    }
+}
+
+/*
+ * The version of the rclone.exe last checked, identified by its path, size and time, so that it is
+ * asked once per file rather than before every listing, and again when the file is replaced
+ */
+static SRWLOCK g_VersionLock = SRWLOCK_INIT;
+static struct {
+    WCHAR path[CONFIG_MAX_PATH];
+    ULONGLONG size, written;
+    unsigned version; /* RCLONE_VERSION(), or VERSION_UNREADABLE */
+} g_CheckedVersion;
+
+#define VERSION_UNREADABLE 1u /* `rclone version` printed no "rclone vX.Y.Z" */
+
+/*
+ * Why `rclone_exe` cannot be used: a version older than RCLONE_MIN_VERSION, or a program that does
+ * not report its version as rclone does or does not answer in time (fail closed). Empty when it is
+ * recent enough, and when `rclone version` failed otherwise (the operation itself then reports why).
+ * FALSE when the user cancelled the check (`cancel`: the paths shown while it runs).
+ */
+static BOOL rclone_version_problem(const WCHAR* rclone_exe, WfxCancelContext* cancel, WCHAR* problem, size_t cap) {
+    problem[0] = L'\0';
+    WIN32_FILE_ATTRIBUTE_DATA attr;
+    if (!GetFileAttributesExW(rclone_exe, GetFileExInfoStandard, &attr)) return TRUE;
+    ULONGLONG size    = ((ULONGLONG)attr.nFileSizeHigh << 32) | attr.nFileSizeLow;
+    ULONGLONG written = ((ULONGLONG)attr.ftLastWriteTime.dwHighDateTime << 32) | attr.ftLastWriteTime.dwLowDateTime;
+    unsigned version  = 0;
+    AcquireSRWLockShared(&g_VersionLock);
+    if (_wcsicmp(g_CheckedVersion.path, rclone_exe) == 0 && g_CheckedVersion.size == size &&
+        g_CheckedVersion.written == written) {
+        version = g_CheckedVersion.version;
+    }
+    ReleaseSRWLockShared(&g_VersionLock);
+
+    if (version == 0) {
+        RcloneExecOptions opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.timeout_ms  = VERSION_TIMEOUT_MS;
+        opts.cancel_proc = wfx_cancel_callback;
+        opts.cancel_ctx  = cancel;
+        WCHAR err[512];
+        RcloneResult res = rclone_read_version(rclone_exe, &opts, &version, err, _countof(err));
+        if (res == RCLONE_ERR_JSON_PARSE) {
+            log_write(L"%ls reports no rclone version (it printed: %ls)", rclone_exe, err);
+            version = VERSION_UNREADABLE;
+        } else if (res == RCLONE_ERR_CANCELLED) {
+            log_write(L"Version check of %ls cancelled", rclone_exe);
+            return FALSE;
+        } else if (res == RCLONE_ERR_TIMEOUT) {
+            /* Not remembered: a virus scanner or a slow disk may have held it up only this time */
+            _snwprintf_s(problem, cap, _TRUNCATE,
+                         L"%ls did not report its version within %u seconds. Check that it is a working rclone.exe.",
+                         rclone_exe, VERSION_TIMEOUT_MS / 1000u);
+            return TRUE;
+        } else if (res != RCLONE_OK) {
+            log_write(L"Version of %ls not known (%ls): not checked", rclone_exe, err);
+            return TRUE;
+        } else {
+            log_write(L"%ls is rclone %u.%u.%u", rclone_exe, version / 1000000u, version / 1000u % 1000u,
+                      version % 1000u);
+        }
+        AcquireSRWLockExclusive(&g_VersionLock);
+        wcsncpy_s(g_CheckedVersion.path, CONFIG_MAX_PATH, rclone_exe, _TRUNCATE);
+        g_CheckedVersion.size    = size;
+        g_CheckedVersion.written = written;
+        g_CheckedVersion.version = version;
+        ReleaseSRWLockExclusive(&g_VersionLock);
+    }
+    if (version == VERSION_UNREADABLE) {
+        _snwprintf_s(problem, cap, _TRUNCATE,
+                     L"%ls does not report its version as rclone does. The plugin needs rclone "
+                     RCLONE_MIN_VERSION_TEXT L" or newer (https://rclone.org/downloads/).",
+                     rclone_exe);
+    } else if (version < RCLONE_MIN_VERSION) {
+        _snwprintf_s(problem, cap, _TRUNCATE,
+                     L"%ls is rclone %u.%u.%u. The plugin needs rclone " RCLONE_MIN_VERSION_TEXT L" or newer, "
+                     L"which lists remotes as JSON. Please update rclone (https://rclone.org/downloads/).",
+                     rclone_exe, version / 1000000u, version / 1000u % 1000u, version % 1000u);
+    }
+    return TRUE;
+}
+
+typedef enum {
+    CONFIG_USABLE,
+    CONFIG_UNUSABLE, /* The user was told why */
+    CONFIG_CANCELLED /* ESC while rclone's version was read */
+} ConfigCheck;
+
+/*
+ * CONFIG_USABLE when rclone.exe was found, the configuration's settings are usable and rclone is
+ * recent enough; otherwise shows the reason before any password prompt. `path` is what Total
+ * Commander asked for, shown while rclone's version is read.
+ */
+static ConfigCheck check_config(const PluginConfig* cfg, const RcloneConfigEntry* entry, const WCHAR* path) {
+    if (!config_is_absolute_path(cfg->rclone_path)) {
+        report_plugin_error(entry->alias, cfg->rclone_path_error[0] != L'\0' ? cfg->rclone_path_error
+                                                                             : L"rclone.exe not found.");
+        return CONFIG_UNUSABLE;
+    }
+    if (entry->settings_error[0] != L'\0') { /* Before rclone is started at all */
+        report_plugin_error(entry->alias, entry->settings_error);
+        return CONFIG_UNUSABLE;
+    }
+    WCHAR problem[CONFIG_MAX_PATH + 256];
+    WfxCancelContext cancel = {path, entry->alias};
+    if (!rclone_version_problem(cfg->rclone_path, &cancel, problem, _countof(problem))) return CONFIG_CANCELLED;
+    if (problem[0] != L'\0') {
+        report_plugin_error(entry->alias, problem);
+        return CONFIG_UNUSABLE;
+    }
+    return CONFIG_USABLE;
+}
+
+/* One operation on a configuration, run by run_with_password() */
+typedef struct {
+    const PluginConfig* cfg;
+    const RcloneConfigEntry* entry;
+    const RcloneAccess* access;
+    const RcloneExecOptions* exec;
+    WCHAR* err;
+    size_t err_cap;
+} ConfigCall;
+
+typedef RcloneResult (*ConfigOperation)(const ConfigCall* call, void* ctx);
+
+/*
+ * TRUE when rclone demonstrably read the configuration: it decrypts it before anything else, so
+ * any of these outcomes proves a password right. A failure that may come before (ESC, a timeout,
+ * a failure to start, a local write error, or anything rclone reports) leaves a password uncached.
+ */
+static BOOL password_proven(RcloneResult res) {
+    return res == RCLONE_OK || res == RCLONE_ERR_PATH_NOT_FOUND || res == RCLONE_ERR_NOT_A_FILE ||
+           res == RCLONE_ERR_JSON_PARSE || res == RCLONE_ERR_TOO_MANY;
+}
+
+/*
+ * Runs `op` with the configuration's password:
+ * - PasswordCommand: given to rclone, which runs it (RCLONE_PASSWORD_COMMAND); never prompted for;
+ * - otherwise the password cached for the configuration, if any; without one rclone first runs with
+ *   none, as most configurations are not encrypted, and only when it answers that it needs one is
+ *   the user asked, up to MAX_PASSWORD_ATTEMPTS times while rclone refuses it.
+ * A typed password is cached once rclone proved it right (password_proven), and a cached one that
+ * rclone refuses is forgotten. Returns
+ * RCLONE_ERR_CANCELLED when the user cancels the prompt or enters nothing.
+ */
+static RcloneResult run_with_password(const PluginConfig* cfg, const RcloneConfigEntry* entry,
+                                      const RcloneExecOptions* exec, ConfigOperation op, void* ctx, WCHAR* err_msg,
+                                      size_t err_cap) {
+    WCHAR password[SESSION_MAX_PASSWORD]; /* Local copy, wiped before returning */
+    WCHAR wrong_hint[PASSWORD_HINT_CHARS] = {0};
+    ULONGLONG generation = 0;
+    RcloneAccess access  = {entry->path, NULL, NULL};
+    ConfigCall call      = {cfg, entry, &access, exec, err_msg, err_cap};
+    RcloneResult res;
+    err_msg[0] = L'\0';
+    /* As an FTP plugin announces a connection when it starts connecting: the log then shows how it went */
+    connection_announce();
+
+    if (entry->password_command[0] != L'\0') {
+        access.password_command = entry->password_command;
+        res = op(&call, ctx);
+        if (res == RCLONE_ERR_WRONG_PASSWORD) conn_log(FALSE, entry->alias, L"The password command's password was refused");
+        return res;
+    }
+
+    LONG forget_count = InterlockedCompareExchange(&g_ForgetCount, 0, 0);
+    BOOL from_cache   = session_get(entry->alias, password, &generation);
+    BOOL typed        = FALSE;
+    access.password = from_cache ? password : NULL;
+    res = op(&call, ctx);
+    for (int attempt = 0;; ++attempt) {
+        if (res == RCLONE_ERR_WRONG_PASSWORD && (from_cache || typed)) {
+            if (from_cache) {
+                session_forget(entry->alias, generation);
+                from_cache = FALSE;
+                conn_log(FALSE, entry->alias, L"The remembered password was refused by rclone and forgotten");
+            } else {
+                conn_log(FALSE, entry->alias, L"Password refused by rclone");
+            }
+            rclone_describe_password(password, wrong_hint, _countof(wrong_hint));
+        } else if (res != RCLONE_ERR_PASSWORD_NEEDED) {
+            break;
+        }
+        SecureZeroMemory(password, sizeof(password));
+        if (attempt >= MAX_PASSWORD_ATTEMPTS) break;
+        if (!prompt_config_password(entry->alias, typed, wrong_hint, password, _countof(password))) {
+            SecureZeroMemory(password, sizeof(password));
+            return RCLONE_ERR_CANCELLED;
+        }
+        typed           = TRUE;
+        access.password = password;
+        err_msg[0]      = L'\0';
+        res = op(&call, ctx);
+    }
+
+    if (password_proven(res)) {
+        if (from_cache) {
+            session_touch(entry->alias, generation);
+        } else if (typed && InterlockedCompareExchange(&g_ForgetCount, 0, 0) == forget_count) {
+            /* Not after the user said to forget passwords while rclone was still checking this one */
+            if (session_put(entry->alias, password)) conn_log(FALSE, entry->alias, L"Password accepted");
+        }
+    }
+    SecureZeroMemory(password, sizeof(password));
+    return res;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Plugin entry points                                                                        */
+/* ------------------------------------------------------------------------------------------ */
+
+BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
+    if (fdwReason == DLL_PROCESS_ATTACH) {
+        /* No DisableThreadLibraryCalls: Microsoft advises against it with the static CRT (/MT) */
+        config_set_plugin_dir_from_module((HMODULE)hinstDLL);
+#if defined(_DEBUG) && !defined(__SANITIZE_ADDRESS__)
+        /*
+         * Debug builds only (build.cmd check): the plugin's own static CRT reports an assertion or
+         * an invalid parameter to stderr and the debugger, not in a modal dialog that would stop an
+         * unattended test run with nobody to click it
+         */
+        _CrtSetReportMode(_CRT_WARN, _CRTDBG_MODE_FILE | _CRTDBG_MODE_DEBUG);
+        _CrtSetReportFile(_CRT_WARN, _CRTDBG_FILE_STDERR);
+        _CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE | _CRTDBG_MODE_DEBUG);
+        _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
+        _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE | _CRTDBG_MODE_DEBUG);
+        _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+#endif
+    } else if (fdwReason == DLL_PROCESS_DETACH) {
+        release_password_session(lpvReserved != NULL);
+    }
+    return TRUE;
+}
+
+/*
+ * Total Commander calls this only while installing the plugin (without FsInitW) and stores the
+ * answer in wincmd.ini, so a later change of RootName needs the plugin to be added again. The
+ * API is ANSI: a configured name the ANSI code page cannot represent, or one longer than maxlen,
+ * yields the default name instead of question marks or a truncated name.
+ */
+void __stdcall FsGetDefRootName(char* DefRootName, int maxlen) {
+    if (DefRootName == NULL || maxlen <= 0) return;
+    WCHAR name[MAX_PATH];
+    load_root_name(name, _countof(name));
+    char ansi[MAX_PATH * 4];
+    if (!root_name_to_ansi(name, ansi, (int)sizeof(ansi)) || strlen(ansi) >= (size_t)maxlen) {
+        WideCharToMultiByte(CP_ACP, 0, CONFIG_DEFAULT_ROOT_NAME, -1, ansi, (int)sizeof(ansi), NULL, NULL);
+    }
+    strncpy_s(DefRootName, (size_t)maxlen, ansi, _TRUNCATE);
+}
+
+int __stdcall FsInit(int PluginNr, tProgressProc pProgressProc, tLogProc pLogProc, tRequestProc pRequestProc) {
+    (void)pProgressProc;
+    (void)pLogProc;
+    (void)pRequestProc;
+    g_PluginNr = PluginNr;
+    return 0;
+}
+
+int __stdcall FsInitW(int PluginNr, tProgressProcW pProgressProcW, tLogProcW pLogProcW, tRequestProcW pRequestProcW) {
+    clear_password_session();
+    InterlockedExchange(&g_Connected, FALSE); /* A new session of Total Commander knows of no connection */
+    g_PluginNr     = PluginNr;
+    g_ProgressProc = pProgressProcW;
+    g_LogProc      = pLogProcW;
+    g_RequestProc  = pRequestProcW;
+
+    PluginConfig cfg; /* Applies [Logging] LogPath before the first log line */
+    load_config(&cfg);
+    config_free(&cfg);
+    log_write(L"FsInitW: TCRcloneBrowser %hs (%u-bit), plugin directory %ls", RCLONE_WFX_PRODUCT_VER,
+              (unsigned)(sizeof(void*) * 8), config_get_plugin_dir());
+    return 0;
+}
+
+/* DefaultIniName tells where Total Commander keeps its settings: the first place for our INI (see config.h) */
+void __stdcall FsSetDefaultParams(FsDefaultParamStruct* dps) {
+    if (dps) config_set_tc_default_ini(dps->DefaultIniName);
+}
+
+/* Logs the effective configuration: files and programs only, the INI holds no secret */
+static void log_configuration(const PluginConfig* cfg) {
+    if (!log_enabled()) return;
+    WCHAR log_path[CONFIG_MAX_PATH];
+    log_get_path(log_path, _countof(log_path));
+    log_write(L"Configuration: %ls", cfg->ini_path[0] != L'\0' ? cfg->ini_path : L"(none)");
+    if (cfg->rclone_path_error[0] != L'\0') {
+        log_write(L"  rclone.exe: %ls", cfg->rclone_path_error);
+    } else {
+        log_write(L"  RclonePath resolved to: %ls", cfg->rclone_path);
+    }
+    log_write(L"  RootName: %ls; LogPath: %ls", cfg->root_name, log_path);
+    log_write(L"  PasswordTimeoutSeconds: %lu; PasswordTimeoutResetOnUse: %ls; ListingCacheSeconds: %lu; "
+              L"ConnectionLog: %ls",
+              (unsigned long)cfg->password_timeout_s, cfg->password_timeout_reset_on_use ? L"yes" : L"no",
+              (unsigned long)cfg->listing_cache_s, cfg->connection_log ? L"yes" : L"no");
+    log_write(L"  %u configurations:", (unsigned)cfg->config_count);
+    for (size_t i = 0; i < cfg->config_count; ++i) {
+        const RcloneConfigEntry* e = &cfg->configs[i];
+        log_write(L"    %ls = %ls", e->alias, e->path[0] != L'\0' ? e->path : L"(rclone's default configuration file)");
+        if (e->settings_error[0] != L'\0') log_write(L"      unusable: %ls", e->settings_error);
+        if (e->password_command[0] != L'\0') log_write(L"      PasswordCommand: %ls", e->password_command);
+    }
+}
+
+/* Reentrant directory enumeration state returned as HANDLE by FsFindFirstW */
+typedef struct {
+    WIN32_FIND_DATAW* items;
+    size_t count;
+    size_t current_index;
+} WfxFindHandle;
+
+/* Wraps a heap-allocated WIN32_FIND_DATAW array into a WfxFindHandle */
+static HANDLE wrap_find_items(WIN32_FIND_DATAW* items, size_t count, WIN32_FIND_DATAW* first_out) {
+    if (count == 0) {
+        free(items);
+        SetLastError(ERROR_NO_MORE_FILES);
+        return INVALID_HANDLE_VALUE;
+    }
+    WfxFindHandle* handle = (WfxFindHandle*)calloc(1, sizeof(WfxFindHandle));
+    if (!handle) {
+        free(items);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
+    handle->items         = items;
+    handle->count         = count;
+    handle->current_index = 1;
+    *first_out            = items[0];
+    return (HANDLE)handle;
+}
+
+/* The root "\": the forget entry (while passwords are cached), then a folder per configuration */
+static HANDLE enumerate_root(WIN32_FIND_DATAW* FindData) {
+    PluginConfig cfg;
+    load_config(&cfg);
+    log_configuration(&cfg);
+    unsigned cached = cached_password_count();
+    WIN32_FIND_DATAW* items = (WIN32_FIND_DATAW*)calloc(cfg.config_count + 1, sizeof(WIN32_FIND_DATAW));
+    if (!items) {
+        config_free(&cfg);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
+    size_t count = 0;
+    if (cached > 0) {
+        items[count].dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+        FS_SET_TIME_UNKNOWN(items[count].ftLastWriteTime);
+        _snwprintf_s(items[count].cFileName, MAX_PATH, _TRUNCATE, L"%ls%u Password%ls", FORGET_ENTRY_PREFIX, cached,
+                     cached == 1 ? L"" : L"s");
+        count++;
+    }
+    for (size_t i = 0; i < cfg.config_count; ++i) {
+        if (is_forget_entry_name(cfg.configs[i].alias)) {
+            log_write(L"Alias '%ls' is reserved for the forget command and not listed", cfg.configs[i].alias);
+            continue;
+        }
+        items[count].dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY;
+        FS_SET_TIME_UNKNOWN(items[count].ftLastWriteTime);
+        wcsncpy_s(items[count].cFileName, MAX_PATH, cfg.configs[i].alias, _TRUNCATE);
+        count++;
+    }
+    config_free(&cfg);
+    return wrap_find_items(items, count, FindData);
+}
+
+/* What FsFindFirstW lists below a configuration */
+typedef struct {
+    const WfxParsedPath* where;
+    WIN32_FIND_DATAW* items;
+    size_t count;
+} ListContext;
+
+/*
+ * The last component of `subpath` (L"" or "\a\b"), or NULL at the remote's root. `rclone lsjson` of a
+ * file lists that file alone, exactly like a folder holding just a file of the same name.
+ */
+static const WCHAR* last_component(const WCHAR* subpath) {
+    size_t len = wcslen(subpath);
+    while (len > 0 && subpath[len - 1] == L'\\') len--;
+    if (len == 0) return NULL;
+    size_t start = len;
+    while (start > 0 && subpath[start - 1] != L'\\') start--;
+    return subpath + start;
+}
+
+static RcloneResult list_operation(const ConfigCall* call, void* ctx_ptr) {
+    ListContext* ctx = (ListContext*)ctx_ptr;
+    ULONGLONG started = GetTickCount64();
+    RcloneResult res;
+    if (ctx->where->level == WFX_PATH_CONFIG) {
+        res = rclone_list_remotes(call->cfg->rclone_path, call->access, call->exec, &ctx->items, &ctx->count, call->err,
+                                  call->err_cap);
+        if (res == RCLONE_OK) {
+            conn_log(FALSE, call->entry->alias, L"%u remotes listed by rclone in %.1f s", (unsigned)ctx->count,
+                     (double)(GetTickCount64() - started) / 1000.0);
+        }
+        return res;
+    }
+    res = rclone_list_folder(call->cfg->rclone_path, call->access, ctx->where->remote, ctx->where->subpath, call->exec,
+                             &ctx->items, &ctx->count, call->err, call->err_cap);
+    if (res != RCLONE_OK) return res;
+
+    /* A path that names a file is listed by rclone as that file: then it is no folder */
+    const WCHAR* last = last_component(ctx->where->subpath);
+    if (last && ctx->count == 1 && (ctx->items[0].dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+        wcsncmp(ctx->items[0].cFileName, last, wcscspn(last, L"\\")) == 0 &&
+        ctx->items[0].cFileName[wcscspn(last, L"\\")] == L'\0') {
+        WIN32_FIND_DATAW self = {0};
+        res = rclone_stat(call->cfg->rclone_path, call->access, ctx->where->remote, ctx->where->subpath, call->exec,
+                          &self, call->err, call->err_cap);
+        if (res == RCLONE_OK && (self.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            res = RCLONE_ERR_PATH_NOT_FOUND;
+        }
+        if (res != RCLONE_OK) {
+            free(ctx->items);
+            ctx->items = NULL;
+            ctx->count = 0;
+            return res;
+        }
+    }
+    conn_log(FALSE, call->entry->alias, L"%ls:%ls listed by rclone in %.1f s (%u entries)", ctx->where->remote,
+             ctx->where->subpath, (double)(GetTickCount64() - started) / 1000.0, (unsigned)ctx->count);
+    return RCLONE_OK;
+}
+
+HANDLE __stdcall FsFindFirst(char* Path, WIN32_FIND_DATAA* FindData) {
+    (void)Path;
+    if (FindData) memset(FindData, 0, sizeof(WIN32_FIND_DATAA));
+    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    return INVALID_HANDLE_VALUE;
+}
+
+HANDLE __stdcall FsFindFirstW(WCHAR* Path, WIN32_FIND_DATAW* FindData) {
+    if (!Path || !FindData) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
+    memset(FindData, 0, sizeof(WIN32_FIND_DATAW));
+
+    WfxParsedPath where;
+    if (!parse_wfx_path(Path, &where)) {
+        SetLastError(ERROR_PATH_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
+    BOOL refresh = note_listed_again(Path);
+    if (where.level == WFX_PATH_ROOT) return enumerate_root(FindData);
+
+    PluginConfig cfg;
+    load_config(&cfg);
+    const RcloneConfigEntry* entry = is_forget_entry_name(where.alias) ? NULL : config_find(&cfg, where.alias);
+    if (!entry) {
+        log_write(L"List %ls: no configuration '%ls' in %ls", Path, where.alias, cfg.ini_path);
+        config_free(&cfg);
+        SetLastError(ERROR_PATH_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
+    ConfigCheck check = check_config(&cfg, entry, Path);
+    if (check != CONFIG_USABLE) {
+        config_free(&cfg);
+        SetLastError(check == CONFIG_CANCELLED ? ERROR_CANCELLED : ERROR_ACCESS_DENIED);
+        return INVALID_HANDLE_VALUE;
+    }
+
+    if (where.level == WFX_PATH_REMOTE && !refresh) {
+        WIN32_FIND_DATAW* cached = NULL;
+        size_t cached_count      = 0;
+        ULONGLONG age_ms         = 0;
+        if (listing_cache_take(Path, entry->path, &cached, &cached_count, &age_ms)) {
+            log_write(L"List %ls: from memory, read %.1f s ago", Path, (double)age_ms / 1000.0);
+            conn_log(FALSE, entry->alias, L"%ls:%ls shown from memory, read %.0f s ago (Ctrl+R reads it again)",
+                     where.remote, where.subpath, (double)age_ms / 1000.0);
+            config_free(&cfg);
+            return wrap_find_items(cached, cached_count, FindData);
+        }
+    }
+
+    log_write(L"List %ls%ls", Path, refresh ? L" (listed again: refresh)" : L"");
+    ULONGLONG generation        = listing_cache_generation();
+    WfxCancelContext cancel_ctx = {Path, entry->alias};
+    RcloneExecOptions exec;
+    memset(&exec, 0, sizeof(exec));
+    exec.timeout_ms  = WFX_RCLONE_TIMEOUT_MS;
+    exec.cancel_proc = wfx_cancel_callback;
+    exec.cancel_ctx  = &cancel_ctx;
+    ListContext ctx  = {&where, NULL, 0};
+    WCHAR err_msg[512];
+    RcloneResult res = run_with_password(&cfg, entry, &exec, list_operation, &ctx, err_msg, _countof(err_msg));
+    if (res != RCLONE_OK) {
+        log_write(L"List %ls failed: %ls", Path, err_msg);
+        if (res != RCLONE_ERR_CANCELLED && res != RCLONE_ERR_PATH_NOT_FOUND) conn_log(FALSE, entry->alias, L"%ls", err_msg);
+        handle_rclone_failure(res, entry->alias, err_msg);
+        config_free(&cfg);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (where.level == WFX_PATH_REMOTE) listing_cache_put(Path, entry->path, ctx.items, ctx.count, generation);
+    config_free(&cfg);
+    return wrap_find_items(ctx.items, ctx.count, FindData);
+}
+
+BOOL __stdcall FsFindNext(HANDLE Hdl, WIN32_FIND_DATAA* FindData) {
+    (void)Hdl;
+    (void)FindData;
+    return FALSE;
+}
+
+BOOL __stdcall FsFindNextW(HANDLE Hdl, WIN32_FIND_DATAW* FindData) {
+    if (Hdl == INVALID_HANDLE_VALUE || Hdl == NULL || FindData == NULL) return FALSE;
+    WfxFindHandle* handle = (WfxFindHandle*)Hdl;
+    if (handle->current_index >= handle->count) return FALSE;
+    *FindData = handle->items[handle->current_index++];
+    return TRUE;
+}
+
+int __stdcall FsFindClose(HANDLE Hdl) {
+    if (Hdl != INVALID_HANDLE_VALUE && Hdl != NULL) {
+        WfxFindHandle* handle = (WfxFindHandle*)Hdl;
+        free(handle->items);
+        free(handle);
+    }
+    return 0;
+}
+
+/* The configuration's folder "\<alias>": its file and how its password is given */
+static int show_config_properties(const WCHAR* alias) {
+    PluginConfig cfg;
+    load_config(&cfg);
+    const RcloneConfigEntry* e = config_find(&cfg, alias);
+    if (!e || !g_RequestProc) {
+        config_free(&cfg);
+        return FS_EXEC_OK;
+    }
+    WCHAR msg[CONFIG_MAX_PATH * 3 + CONFIG_ERROR_CHARS + 256], unused[4] = {0};
+    _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"rclone configuration '%ls'\n\nFile: %ls\nPassword: %ls%ls%ls%ls",
+                 e->alias, e->path[0] != L'\0' ? e->path : L"rclone's default configuration file",
+                 e->password_command[0] != L'\0' ? L"from the command "
+                 : session_exists(e->alias)        ? L"entered, remembered"
+                                                   : L"asked for when the file is encrypted",
+                 e->password_command,
+                 e->settings_error[0] != L'\0' ? L"\n\nUnusable: " : L"", e->settings_error);
+    g_RequestProc(g_PluginNr, RT_MsgOK, cfg.root_name, msg, unused, _countof(unused));
+    config_free(&cfg);
+    return FS_EXEC_OK;
+}
+
+int __stdcall FsExecuteFileW(HWND MainWin, WCHAR* RemoteName, WCHAR* Verb) {
+    (void)MainWin;
+    if (!RemoteName || !Verb) return FS_EXEC_ERROR;
+    WfxParsedPath where;
+    BOOL parsed    = parse_wfx_path(RemoteName, &where);
+    BOOL is_forget = parsed && where.level == WFX_PATH_CONFIG && is_forget_entry_name(where.alias);
+
+    if (_wcsicmp(Verb, L"open") == 0) {
+        if (!is_forget) return FS_EXEC_YOURSELF;
+        unsigned n = cached_password_count();
+        clear_password_session();
+        log_write(L"Forget All Passwords: %u cached password(s) wiped", n);
+        report_status(L"All remembered passwords and cached listings forgotten; Disconnect closes this toolbar");
+        if (g_RequestProc) {
+            WCHAR msg[128], title[MAX_PATH], unused[4] = {0};
+            if (n == 0) {
+                wcscpy_s(msg, _countof(msg), L"No configuration password was remembered.");
+            } else {
+                _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"Forgot %u remembered configuration password%ls.", n,
+                             n == 1 ? L"" : L"s");
+            }
+            load_root_name(title, _countof(title));
+            g_RequestProc(g_PluginNr, RT_MsgOK, title, msg, unused, _countof(unused));
+        }
+        wcscpy_s(RemoteName, MAX_PATH, L"\\");
+        return FS_EXEC_SYMLINK;
+    }
+    if (_wcsicmp(Verb, L"properties") == 0) {
+        return parsed && where.level == WFX_PATH_CONFIG && !is_forget ? show_config_properties(where.alias) : FS_EXEC_OK;
+    }
+    /*
+     * The transfer mode of the connections toolbar (undocumented verb "MODE I", "MODE A", or
+     * "MODE X <text-file extensions>" for automatic): Total Commander only tells the plugin, and
+     * rclone cat always delivers the bytes unchanged, so every mode is accepted and ignored
+     */
+    if (_wcsnicmp(Verb, L"mode", 4) == 0 && (Verb[4] == L'\0' || Verb[4] == L' ')) {
+        log_write(L"Transfer mode '%ls' ignored: files are always copied byte for byte", Verb);
+        return FS_EXEC_OK;
+    }
+    return FS_EXEC_ERROR;
+}
+
+/*
+ * The Disconnect button of Total Commander's connections toolbar (the connection announced by
+ * connection_announce): forgets every password and the cached listings, as the forget entry does.
+ * Total Commander then switches the panel back to where it was before the connection.
+ */
+BOOL __stdcall FsDisconnectW(WCHAR* DisconnectRoot) {
+    if (!InterlockedExchange(&g_Connected, FALSE)) return TRUE; /* Nothing announced: nothing open */
+    unsigned n = cached_password_count();
+    clear_password_session();
+    log_write(L"Disconnect %ls: %u cached password(s) and the cached listings forgotten",
+              DisconnectRoot ? DisconnectRoot : L"(null)", n);
+    if (g_LogProc) {
+        WCHAR details[] = L"All remembered passwords and cached listings forgotten";
+        WCHAR text[]    = L"DISCONNECT \\";
+        g_LogProc(g_PluginNr, MSGTYPE_DETAILS, details);
+        g_LogProc(g_PluginNr, MSGTYPE_DISCONNECT, text);
+    }
+    return TRUE;
+}
+
+BOOL __stdcall FsDisconnect(char* DisconnectRoot) {
+    WCHAR root_w[MAX_PATH];
+    if (!DisconnectRoot || MultiByteToWideChar(CP_ACP, 0, DisconnectRoot, -1, root_w, MAX_PATH) == 0) return TRUE;
+    return FsDisconnectW(root_w);
+}
+
+int __stdcall FsExecuteFile(HWND MainWin, char* RemoteName, char* Verb) {
+    WCHAR remote_w[MAX_PATH], verb_w[MAX_PATH];
+    if (!RemoteName || !Verb || MultiByteToWideChar(CP_ACP, 0, RemoteName, -1, remote_w, MAX_PATH) == 0 ||
+        MultiByteToWideChar(CP_ACP, 0, Verb, -1, verb_w, MAX_PATH) == 0) {
+        return FS_EXEC_ERROR;
+    }
+    int rc = FsExecuteFileW(MainWin, remote_w, verb_w);
+    if (rc == FS_EXEC_SYMLINK && WideCharToMultiByte(CP_ACP, 0, remote_w, -1, RemoteName, MAX_PATH, NULL, NULL) == 0) {
+        return FS_EXEC_ERROR; /* Cannot hand the new path back */
+    }
+    return rc;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Copying a file                                                                             */
+/* ------------------------------------------------------------------------------------------ */
+
+typedef struct {
+    WCHAR* remote_name;
+    WCHAR* local_name;
+    ULONGLONG total_size;
+} WfxCopyProgressContext;
+
+/* Reports byte-level progress to Total Commander during FsGetFileW; returns TRUE on user abort */
+static BOOL wfx_copy_progress_callback(ULONGLONG bytes_written, void* user_data) {
+    if (!g_ProgressProc) return FALSE;
+    const WfxCopyProgressContext* ctx = (const WfxCopyProgressContext*)user_data;
+    int pct = 0;
+    if (ctx && ctx->total_size > 0) {
+        ULONGLONG raw = (bytes_written * 100ULL) / ctx->total_size;
+        pct           = (raw >= 99ULL) ? 99 : (int)raw;
+    }
+    WCHAR* src = (ctx && ctx->remote_name) ? ctx->remote_name : L"";
+    WCHAR* dst = (ctx && ctx->local_name) ? ctx->local_name : L"";
+    return g_ProgressProc(g_PluginNr, src, dst, pct) != 0;
+}
+
+typedef struct {
+    const WfxParsedPath* where;
+    const WCHAR* remote_name; /* As Total Commander named it */
+    const WCHAR* local_name;
+    BOOL overwrite;
+    WfxCopyProgressContext* progress;
+} GetFileContext;
+
+/*
+ * Copies the file: only once it is known to be one, from the listing Total Commander just showed
+ * (listing_cache_find) or else from `rclone lsjson --stat`, as `rclone cat` of a folder would write
+ * all its files into the local one
+ */
+static RcloneResult get_file_operation(const ConfigCall* call, void* ctx_ptr) {
+    GetFileContext* ctx = (GetFileContext*)ctx_ptr;
+    WIN32_FIND_DATAW item = {0}; /* Filled by one of two calls: MSVC's C4701 cannot tell */
+    BOOL known = FALSE;
+    const WCHAR* sep = wcsrchr(ctx->remote_name, L'\\');
+    if (sep && sep[1] != L'\0') {
+        size_t len = (size_t)(sep - ctx->remote_name);
+        WCHAR folder[CONFIG_MAX_PATH + MAX_PATH];
+        if (len < _countof(folder)) {
+            wmemcpy(folder, ctx->remote_name, len);
+            folder[len] = L'\0';
+            known       = listing_cache_find(folder, call->entry->path, sep + 1, &item);
+        }
+    }
+    if (!known) {
+        RcloneResult res = rclone_stat(call->cfg->rclone_path, call->access, ctx->where->remote, ctx->where->subpath,
+                                       call->exec, &item, call->err, call->err_cap);
+        if (res != RCLONE_OK) return res;
+    }
+    if ((item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return RCLONE_ERR_NOT_A_FILE;
+    ctx->progress->total_size = ((ULONGLONG)item.nFileSizeHigh << 32) | item.nFileSizeLow;
+    RcloneResult res = rclone_copy_file(call->cfg->rclone_path, call->access, ctx->where->remote, ctx->where->subpath,
+                                        ctx->local_name, ctx->overwrite, ctx->progress->total_size != 0,
+                                        &item.ftLastWriteTime, WFX_RCLONE_TIMEOUT_MS,
+                                        wfx_copy_progress_callback, ctx->progress, call->err, call->err_cap);
+    return res;
+}
+
+int __stdcall FsGetFile(char* RemoteName, char* LocalName, int CopyFlags, RemoteInfoStruct* ri) {
+    (void)RemoteName;
+    (void)LocalName;
+    (void)CopyFlags;
+    (void)ri;
+    return FS_FILE_NOTSUPPORTED;
+}
+
+int __stdcall FsGetFileW(WCHAR* RemoteName, WCHAR* LocalName, int CopyFlags, RemoteInfoStruct* ri) {
+    if (!RemoteName || !LocalName || RemoteName[0] == L'\0' || LocalName[0] == L'\0') return FS_FILE_NOTFOUND;
+
+    /* Read-only: move (delete after copy) and partial resume are unsupported */
+    if ((CopyFlags & (FS_COPYFLAGS_MOVE | FS_COPYFLAGS_RESUME)) != 0) return FS_FILE_NOTSUPPORTED;
+    if (ri != NULL && (ri->Attr & FILE_ATTRIBUTE_DIRECTORY) != 0) return FS_FILE_NOTSUPPORTED;
+
+    WfxParsedPath where;
+    if (!parse_wfx_path(RemoteName, &where) || where.level != WFX_PATH_REMOTE || !last_component(where.subpath)) {
+        return FS_FILE_NOTFOUND;
+    }
+
+    /*
+     * A name legal on the remote may mean something else here ("a:b" is a stream of "a", "CON" a
+     * device, "a." the file "a"), also a folder's that Total Commander created for the copy; the
+     * remote keeps the name, the copy is refused
+     */
+    if (!config_is_plain_local_path(LocalName)) {
+        log_write(L"Copy %ls refused: Windows cannot store a file named as in %ls", RemoteName, LocalName);
+        return FS_FILE_WRITEERROR;
+    }
+
+    /* Total Commander calls FsGetFileW first without FS_COPYFLAGS_OVERWRITE to probe for collisions */
+    DWORD local_attr = GetFileAttributesW(LocalName);
+    if (local_attr != INVALID_FILE_ATTRIBUTES) {
+        if ((local_attr & FILE_ATTRIBUTE_DIRECTORY) != 0) return FS_FILE_WRITEERROR;
+        if ((CopyFlags & FS_COPYFLAGS_OVERWRITE) == 0) return FS_FILE_EXISTS;
+    }
+
+    PluginConfig cfg;
+    load_config(&cfg);
+    const RcloneConfigEntry* entry = is_forget_entry_name(where.alias) ? NULL : config_find(&cfg, where.alias);
+    if (!entry) {
+        config_free(&cfg);
+        return FS_FILE_NOTFOUND;
+    }
+    ConfigCheck check = check_config(&cfg, entry, RemoteName);
+    if (check != CONFIG_USABLE) {
+        config_free(&cfg);
+        return check == CONFIG_CANCELLED ? FS_FILE_USERABORT : FS_FILE_READERROR;
+    }
+    if (g_ProgressProc && g_ProgressProc(g_PluginNr, RemoteName, LocalName, 0) != 0) {
+        config_free(&cfg);
+        return FS_FILE_USERABORT;
+    }
+    log_write(L"Copy %ls -> %ls%ls", RemoteName, LocalName, (CopyFlags & FS_COPYFLAGS_OVERWRITE) ? L" (overwrite)" : L"");
+
+    WfxCopyProgressContext prog_ctx = {RemoteName, LocalName, 0};
+    WfxCancelContext cancel_ctx     = {RemoteName, entry->alias};
+    RcloneExecOptions exec;
+    memset(&exec, 0, sizeof(exec));
+    exec.timeout_ms  = WFX_RCLONE_TIMEOUT_MS;
+    exec.cancel_proc = wfx_cancel_callback;
+    exec.cancel_ctx  = &cancel_ctx;
+    GetFileContext ctx = {&where, RemoteName, LocalName, (CopyFlags & FS_COPYFLAGS_OVERWRITE) != 0, &prog_ctx};
+    WCHAR err_msg[512];
+    RcloneResult res = run_with_password(&cfg, entry, &exec, get_file_operation, &ctx, err_msg, _countof(err_msg));
+
+    int ret = FS_FILE_READERROR;
+    switch (res) {
+        case RCLONE_OK:
+            if (g_ProgressProc) g_ProgressProc(g_PluginNr, RemoteName, LocalName, 100);
+            if (g_LogProc && InterlockedCompareExchange(&g_Connected, 0, 0)) { /* WFX SDK: "source -> target" */
+                WCHAR done[MAX_PATH * 2 + 8];
+                _snwprintf_s(done, _countof(done), _TRUNCATE, L"%ls -> %ls", RemoteName, LocalName);
+                g_LogProc(g_PluginNr, MSGTYPE_TRANSFERCOMPLETE, done);
+            }
+            ret = FS_FILE_OK;
+            break;
+        case RCLONE_ERR_CANCELLED: /* Also a cancelled or empty password prompt */
+            ret = FS_FILE_USERABORT;
+            break;
+        case RCLONE_ERR_PATH_NOT_FOUND:
+        case RCLONE_ERR_NOT_A_FILE:
+            if (err_msg[0] != L'\0') log_write(L"Copy %ls failed: %ls", RemoteName, err_msg);
+            ret = FS_FILE_NOTFOUND;
+            break;
+        case RCLONE_ERR_LOCAL_WRITE:
+            ret = FS_FILE_WRITEERROR;
+            break;
+        default:
+            log_write(L"Copy %ls failed: %ls", RemoteName, err_msg);
+            handle_rclone_failure(res, entry->alias, err_msg);
+            ret = FS_FILE_READERROR;
+            break;
+    }
+    config_free(&cfg);
+    return ret;
+}

@@ -1,0 +1,1373 @@
+/*
+ * Black-box test of the built plugin DLL: it is loaded the way Total Commander loads it
+ * (LoadLibrary + GetProcAddress) and driven through the exported WFX entry points only.
+ * Expects the plugin (TCRcloneBrowser.wfx64 or TCRcloneBrowser.wfx, matching this test's bitness),
+ * fake_rclone.exe and the staged pluginst.inf in the directory of this executable, where the build
+ * puts them; skipped when the plugin is absent, e.g. in AddressSanitizer test runs. The live test
+ * reads tmp\rclone.exe relative to the current directory, which the build sets to the repository
+ * root, and is skipped without it.
+ */
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#include <windows.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#if defined(_DEBUG) && !defined(__SANITIZE_ADDRESS__)
+#include <crtdbg.h>
+#endif
+#include <string.h>
+#include <wchar.h>
+#include "version.h"
+
+/* Full paths of the built plugin, the fake rclone and the staged pluginst.inf next to this executable */
+static WCHAR g_plugin_dll[MAX_PATH];
+static WCHAR g_fake_rclone[MAX_PATH];
+static WCHAR g_pluginst_inf[MAX_PATH];
+
+static int g_tests_run    = 0;
+static int g_tests_failed = 0;
+
+/* The last check that finished, for the watchdog (see watchdog_thread) */
+static volatile LONG g_checks_done = 0;
+static const char* volatile g_last_check_function = "main";
+static volatile LONG g_last_check_line = 0;
+static const char* volatile g_last_check = "(none yet)";
+#define CHECK_DONE(msg) do { \
+    g_last_check_function = __FUNCTION__; \
+    g_last_check_line     = __LINE__; \
+    g_last_check          = (msg); \
+    InterlockedIncrement(&g_checks_done); \
+} while (0)
+
+#define EXPECT_TRUE(cond, msg) do { \
+    g_tests_run++; \
+    if (!(cond)) { \
+        printf("[FAIL] %s:%d: %s\n", __FUNCTION__, __LINE__, (msg)); \
+        g_tests_failed++; \
+        CHECK_DONE(msg); \
+        return; \
+    } \
+    CHECK_DONE(msg); \
+} while (0)
+
+#define EXPECT_WSTR_EQ(actual, expected, msg) do { \
+    g_tests_run++; \
+    if (wcscmp((actual), (expected)) != 0) { \
+        printf("[FAIL] %s:%d: %s (expected '%ls', got '%ls')\n", \
+               __FUNCTION__, __LINE__, (msg), (expected), (actual)); \
+        g_tests_failed++; \
+        CHECK_DONE(msg); \
+        return; \
+    } \
+    CHECK_DONE(msg); \
+} while (0)
+
+/* Local copies of the WFX constants and prototypes (the plugin is only reachable through GetProcAddress) */
+#define RT_Password            2
+#define RT_MsgOK               8
+#define MSGTYPE_CONNECT        1
+#define MSGTYPE_DISCONNECT     2
+#define MSGTYPE_IMPORTANTERROR 6
+
+#define FS_FILE_OK             0
+#define FS_FILE_EXISTS         1
+#define FS_FILE_NOTFOUND       2
+#define FS_FILE_READERROR      3
+#define FS_FILE_WRITEERROR     4
+#define FS_FILE_USERABORT      5
+#define FS_FILE_NOTSUPPORTED   6
+#define FS_EXEC_OK             0
+#define FS_EXEC_ERROR          1
+#define FS_EXEC_YOURSELF       (-1)
+#define FS_EXEC_SYMLINK        (-2)
+
+#define FS_COPYFLAGS_OVERWRITE 1
+#define FS_COPYFLAGS_RESUME    2
+#define FS_COPYFLAGS_MOVE      4
+
+typedef struct {
+    int size;
+    DWORD PluginInterfaceVersionLow;
+    DWORD PluginInterfaceVersionHi;
+    char DefaultIniName[MAX_PATH];
+} DefaultParams;
+
+typedef struct {
+    DWORD SizeLow;
+    DWORD SizeHigh;
+    FILETIME LastWriteTime;
+    int Attr;
+} RemoteInfo;
+
+typedef int    (__stdcall *PFN_InitW)(int, void*, void*, void*);
+typedef void   (__stdcall *PFN_GetDefRootName)(char*, int);
+typedef void   (__stdcall *PFN_SetDefaultParams)(DefaultParams*);
+typedef HANDLE (__stdcall *PFN_FindFirstW)(WCHAR*, WIN32_FIND_DATAW*);
+typedef HANDLE (__stdcall *PFN_FindFirst)(char*, WIN32_FIND_DATAA*);
+typedef BOOL   (__stdcall *PFN_FindNextW)(HANDLE, WIN32_FIND_DATAW*);
+typedef int    (__stdcall *PFN_FindClose)(HANDLE);
+typedef int    (__stdcall *PFN_GetFile)(char*, char*, int, RemoteInfo*);
+typedef int    (__stdcall *PFN_GetFileW)(WCHAR*, WCHAR*, int, RemoteInfo*);
+typedef int    (__stdcall *PFN_ExecuteFileW)(HWND, WCHAR*, WCHAR*);
+typedef BOOL   (__stdcall *PFN_DisconnectW)(WCHAR*);
+
+typedef struct {
+    HMODULE module;
+    PFN_InitW init_w;
+    PFN_GetDefRootName get_root_name;
+    PFN_SetDefaultParams set_default_params;
+    PFN_FindFirstW find_first_w;
+    PFN_FindFirst find_first;
+    PFN_FindNextW find_next_w;
+    PFN_FindClose find_close;
+    PFN_GetFile get_file;
+    PFN_GetFileW get_file_w;
+    PFN_ExecuteFileW execute_w;
+    PFN_DisconnectW disconnect_w;
+} Plugin;
+
+static void delete_tree(const WCHAR* path);
+
+/*
+ * An empty folder for one scenario. Process IDs are reused (quickly under Wine), so what a failed
+ * earlier run left behind under the same name is removed first.
+ */
+static BOOL make_unique_dir(const WCHAR* tag, WCHAR* out, size_t cap) {
+    WCHAR tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    swprintf_s(out, cap, L"%ls%ls_%lu", tmp, tag, GetCurrentProcessId());
+    delete_tree(out);
+    return CreateDirectoryW(out, NULL) != FALSE;
+}
+
+static BOOL write_file(const WCHAR* path, const char* text) {
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD written = 0, len = (DWORD)strlen(text);
+    BOOL ok = (h != INVALID_HANDLE_VALUE) && WriteFile(h, text, len, &written, NULL) && written == len;
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    return ok;
+}
+
+/* Writes printf-formatted wide text as UTF-8 (how the INI files are saved) */
+static BOOL write_utf8(const WCHAR* path, const WCHAR* fmt, ...) {
+    static WCHAR text[16384];
+    static char utf8[sizeof(text) * 3 / sizeof(WCHAR) + 1];
+    va_list args;
+    va_start(args, fmt);
+    int n = _vsnwprintf_s(text, _countof(text), _TRUNCATE, fmt, args);
+    va_end(args);
+    if (n < 0) return FALSE;
+    if (WideCharToMultiByte(CP_UTF8, 0, text, -1, utf8, (int)sizeof(utf8), NULL, NULL) == 0) return FALSE;
+    return write_file(path, utf8);
+}
+
+/* Reads a whole file as a NUL-terminated byte string (caller frees); NULL when missing */
+static char* read_text_file(const WCHAR* path) {
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    DWORD size = GetFileSize(h, NULL), got = 0;
+    char* buf = (char*)malloc((size_t)size + 1);
+    if (buf && ReadFile(h, buf, size, &got, NULL)) {
+        buf[got] = '\0';
+    } else {
+        free(buf);
+        buf = NULL;
+    }
+    CloseHandle(h);
+    return buf;
+}
+
+/* TRUE when the file holds exactly `text` */
+static BOOL file_is(const WCHAR* path, const char* text) {
+    char* data = read_text_file(path);
+    BOOL same  = data && strcmp(data, text) == 0;
+    free(data);
+    return same;
+}
+
+/* Number of times `what` (UTF-8) occurs in the file; 0 when it is missing */
+static int count_in_file(const WCHAR* path, const char* what) {
+    char* data = read_text_file(path);
+    int n = 0;
+    for (const char* p = data; p && (p = strstr(p, what)) != NULL; p++) n++;
+    free(data);
+    return n;
+}
+
+/* The same for wide text, compared as UTF-8 */
+static int count_in_file_w(const WCHAR* path, const WCHAR* what) {
+    char utf8[1024];
+    if (WideCharToMultiByte(CP_UTF8, 0, what, -1, utf8, (int)sizeof(utf8), NULL, NULL) == 0) return -1;
+    return count_in_file(path, utf8);
+}
+
+/* Number of lines in a file (the fake rclone writes one per run) */
+static int count_lines(const WCHAR* path) {
+    return count_in_file(path, "\n");
+}
+
+/* Copies the DLL into dir (so DllMain resolves that directory as the plugin directory) and loads it */
+static BOOL load_plugin_copy(const WCHAR* dir, Plugin* p) {
+    WCHAR dest[MAX_PATH];
+    memset(p, 0, sizeof(*p));
+    swprintf_s(dest, MAX_PATH, L"%ls\\" RCLONE_WFX_FILE_NAME, dir);
+    if (!CopyFileW(g_plugin_dll, dest, FALSE)) return FALSE;
+    p->module = LoadLibraryW(dest);
+    if (!p->module) return FALSE;
+    p->init_w            = (PFN_InitW)(void*)GetProcAddress(p->module, "FsInitW");
+    p->get_root_name     = (PFN_GetDefRootName)(void*)GetProcAddress(p->module, "FsGetDefRootName");
+    p->set_default_params = (PFN_SetDefaultParams)(void*)GetProcAddress(p->module, "FsSetDefaultParams");
+    p->find_first_w      = (PFN_FindFirstW)(void*)GetProcAddress(p->module, "FsFindFirstW");
+    p->find_first        = (PFN_FindFirst)(void*)GetProcAddress(p->module, "FsFindFirst");
+    p->find_next_w       = (PFN_FindNextW)(void*)GetProcAddress(p->module, "FsFindNextW");
+    p->find_close        = (PFN_FindClose)(void*)GetProcAddress(p->module, "FsFindClose");
+    p->get_file          = (PFN_GetFile)(void*)GetProcAddress(p->module, "FsGetFile");
+    p->get_file_w        = (PFN_GetFileW)(void*)GetProcAddress(p->module, "FsGetFileW");
+    p->execute_w         = (PFN_ExecuteFileW)(void*)GetProcAddress(p->module, "FsExecuteFileW");
+    p->disconnect_w      = (PFN_DisconnectW)(void*)GetProcAddress(p->module, "FsDisconnectW");
+    return p->init_w && p->get_root_name && p->set_default_params && p->find_first_w && p->find_first &&
+           p->find_next_w && p->find_close && p->get_file && p->get_file_w && p->execute_w && p->disconnect_w;
+}
+
+static void unload_plugin_copy(Plugin* p, const WCHAR* dir) {
+    WCHAR dest[MAX_PATH];
+    if (p->module) FreeLibrary(p->module);
+    p->module = NULL;
+    swprintf_s(dest, MAX_PATH, L"%ls\\" RCLONE_WFX_FILE_NAME, dir);
+    DeleteFileW(dest);
+}
+
+/* Deletes a folder with everything in it */
+static void delete_tree(const WCHAR* path) {
+    WCHAR pattern[MAX_PATH * 2];
+    swprintf_s(pattern, _countof(pattern), L"%ls\\*", path);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            WCHAR child[MAX_PATH * 2];
+            swprintf_s(child, _countof(child), L"%ls\\%ls", path, fd.cFileName);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                delete_tree(child);
+            } else {
+                SetFileAttributesW(child, FILE_ATTRIBUTE_NORMAL);
+                DeleteFileW(child);
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(path);
+}
+
+/* The loaded image's data directory `index`, NULL when it has none */
+static const BYTE* image_directory(HMODULE m, int index, DWORD* size) {
+    const BYTE* base             = (const BYTE*)m;
+    const IMAGE_DOS_HEADER* dos  = (const IMAGE_DOS_HEADER*)base;
+    const IMAGE_NT_HEADERS* nt   = (const IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+    const IMAGE_DATA_DIRECTORY d = nt->OptionalHeader.DataDirectory[index];
+    *size                        = d.Size;
+    return d.VirtualAddress != 0 ? base + d.VirtualAddress : NULL;
+}
+
+/* TRUE when `name` is one of the `count` names in `names` */
+static BOOL name_listed(const char* name, const char* const* names, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        if (strcmp(name, names[i]) == 0) return TRUE;
+    }
+    return FALSE;
+}
+
+/* Exact export surface: read-only + file extraction entry points present, write/delete/move absent */
+static void test_export_surface(void) {
+    HMODULE m = LoadLibraryW(g_plugin_dll);
+    EXPECT_TRUE(m != NULL, "Plugin DLL loads");
+
+    const char* required[] = {"FsInit", "FsInitW", "FsFindFirst", "FsFindFirstW", "FsFindNext",
+                              "FsFindNextW", "FsFindClose", "FsGetDefRootName", "FsSetDefaultParams",
+                              "FsGetFile", "FsGetFileW", "FsExecuteFile", "FsExecuteFileW",
+                              "FsDisconnect", "FsDisconnectW"};
+    for (size_t i = 0; i < _countof(required); ++i) {
+        FARPROC fn = GetProcAddress(m, required[i]);
+        g_tests_run++;
+        if (!fn) {
+            printf("[FAIL] test_export_surface: missing export %s\n", required[i]);
+            g_tests_failed++;
+        }
+    }
+
+    /*
+     * Exactly these: Total Commander enables a feature as soon as its function is exported, so
+     * nothing else may be (FsSetCryptCallback, FsStatusInfo, FsContent*, ...)
+     */
+    DWORD dir_size = 0;
+    const IMAGE_EXPORT_DIRECTORY* exports =
+        (const IMAGE_EXPORT_DIRECTORY*)image_directory(m, IMAGE_DIRECTORY_ENTRY_EXPORT, &dir_size);
+    EXPECT_TRUE(exports != NULL && exports->NumberOfNames == _countof(required) &&
+                    exports->NumberOfFunctions == _countof(required),
+                "The DLL exports exactly the read-only entry points, by name only");
+    const DWORD* names = (const DWORD*)((const BYTE*)m + exports->AddressOfNames);
+    for (DWORD i = 0; i < exports->NumberOfNames; ++i) {
+        const char* name = (const char*)m + names[i];
+        g_tests_run++;
+        if (!name_listed(name, required, _countof(required))) {
+            printf("[FAIL] test_export_surface: unexpected export %s\n", name);
+            g_tests_failed++;
+        }
+    }
+
+    /* Imports: the system DLLs README names (and, built with MinGW, its universal CRT) */
+    static const char* const allowed[] = {"KERNEL32.dll", "CRYPT32.dll"};
+    const IMAGE_IMPORT_DESCRIPTOR* imports =
+        (const IMAGE_IMPORT_DESCRIPTOR*)image_directory(m, IMAGE_DIRECTORY_ENTRY_IMPORT, &dir_size);
+    EXPECT_TRUE(imports != NULL, "The DLL has an import table");
+    for (; imports->Name != 0; ++imports) {
+        const char* dll = (const char*)m + imports->Name;
+        BOOL ok         = FALSE;
+        for (size_t i = 0; i < _countof(allowed); ++i) ok = ok || _stricmp(dll, allowed[i]) == 0;
+#ifndef _MSC_VER
+        ok = ok || _strnicmp(dll, "api-ms-win-crt-", 15) == 0;
+#endif
+        g_tests_run++;
+        if (!ok) {
+            printf("[FAIL] test_export_surface: unexpected import %s\n", dll);
+            g_tests_failed++;
+        }
+    }
+
+    /* Modification/deletion/move functions must NOT be exported: Total Commander would call them */
+    const char* forbidden[] = {"FsPutFile", "FsPutFileW", "FsDeleteFile", "FsDeleteFileW",
+                               "FsMkDir", "FsMkDirW", "FsRemoveDir", "FsRemoveDirW",
+                               "FsRenMovFile", "FsRenMovFileW", "FsSetAttr", "FsSetAttrW",
+                               "FsSetTime", "FsSetTimeW", "json_parse", "json_free", "DllMain"};
+    for (size_t i = 0; i < _countof(forbidden); ++i) {
+        FARPROC fn = GetProcAddress(m, forbidden[i]);
+        g_tests_run++;
+        if (fn) {
+            printf("[FAIL] test_export_surface: unexpected export %s\n", forbidden[i]);
+            g_tests_failed++;
+        }
+    }
+
+    /* Verify embedded plugin icon resource (ID 1, 5 frames: 16x16, 24x24, 32x32, 48x48, 256x256) */
+    HRSRC hGroup = FindResourceW(m, MAKEINTRESOURCEW(1), (LPCWSTR)RT_GROUP_ICON);
+    EXPECT_TRUE(hGroup != NULL && SizeofResource(m, hGroup) >= 6 + 5 * 14,
+                "Embedded RT_GROUP_ICON #1 present with 5 icon frames");
+    for (WORD id = 1; id <= 5; ++id) {
+        HRSRC hIcon = FindResourceW(m, MAKEINTRESOURCEW(id), (LPCWSTR)RT_ICON);
+        EXPECT_TRUE(hIcon != NULL && SizeofResource(m, hIcon) > 0, "Embedded RT_ICON frame present");
+    }
+
+    /* Verify embedded VS_VERSION_INFO resource (FileVersion, ProductName, VS_FIXEDFILEINFO signature) */
+    HRSRC hVer = FindResourceW(m, MAKEINTRESOURCEW(VS_VERSION_INFO), (LPCWSTR)RT_VERSION);
+    DWORD verSize = hVer ? SizeofResource(m, hVer) : 0;
+    HGLOBAL hVerMem = hVer ? LoadResource(m, hVer) : NULL;
+    const BYTE* verBytes = hVerMem ? (const BYTE*)LockResource(hVerMem) : NULL;
+    EXPECT_TRUE(verBytes != NULL && verSize >= 92, "Embedded RT_VERSION (VS_VERSION_INFO) resource present");
+    BOOL foundFixed = FALSE;
+    DWORD expectedMS = ((DWORD)RCLONE_WFX_VER_MAJOR << 16) | (DWORD)RCLONE_WFX_VER_MINOR;
+    DWORD expectedLS = ((DWORD)RCLONE_WFX_VER_PATCH << 16) | (DWORD)RCLONE_WFX_VER_BUILD;
+    for (DWORD off = 0; verBytes && off + sizeof(VS_FIXEDFILEINFO) <= verSize; off += 4) {
+        const VS_FIXEDFILEINFO* ffi = (const VS_FIXEDFILEINFO*)(verBytes + off);
+        if (ffi->dwSignature == 0xFEEF04BDu) {
+            foundFixed = (ffi->dwFileVersionMS == expectedMS && ffi->dwFileVersionLS == expectedLS &&
+                          ffi->dwProductVersionMS == expectedMS && ffi->dwProductVersionLS == expectedLS &&
+                          ffi->dwFileType == VFT_DLL);
+            break;
+        }
+    }
+    EXPECT_TRUE(foundFixed, "VS_FIXEDFILEINFO matches RCLONE_WFX_VERSION_CSV and VFT_DLL");
+
+    /* Verify the staged pluginst.inf manifest matches Total Commander auto-install specification */
+    WCHAR infType[32] = {0}, infFile[64] = {0}, infVer[32] = {0}, infDir[64] = {0};
+    GetPrivateProfileStringW(L"plugininstall", L"type", L"", infType, _countof(infType), g_pluginst_inf);
+    GetPrivateProfileStringW(L"plugininstall", L"file", L"", infFile, _countof(infFile), g_pluginst_inf);
+    GetPrivateProfileStringW(L"plugininstall", L"version", L"", infVer, _countof(infVer), g_pluginst_inf);
+    GetPrivateProfileStringW(L"plugininstall", L"defaultdir", L"", infDir, _countof(infDir), g_pluginst_inf);
+    /* Checked one by one so a failure shows the value actually read (empty: no [plugininstall]) */
+    EXPECT_WSTR_EQ(infType, L"wfx", "Staged pluginst.inf: type=");
+    EXPECT_WSTR_EQ(infFile, L"TCRcloneBrowser.wfx", "Staged pluginst.inf: file= names the 32-bit plugin DLL");
+    EXPECT_WSTR_EQ(infVer, L"" RCLONE_WFX_PRODUCT_VER, "Staged pluginst.inf: version= matches version.h");
+    EXPECT_WSTR_EQ(infDir, L"TCRcloneBrowser", "Staged pluginst.inf: defaultdir=");
+
+    FreeLibrary(m);
+}
+
+/* FsFindFirstW with a constant path (Total Commander passes a writable buffer) */
+static HANDLE find_first(const Plugin* p, const WCHAR* path, WIN32_FIND_DATAW* fd) {
+    WCHAR buf[MAX_PATH * 2];
+    wcscpy_s(buf, _countof(buf), path);
+    return p->find_first_w(buf, fd);
+}
+
+/*
+ * Lists `path` into `names` ("a|b|c|", up to `cap`) and returns the number of entries, or -1 with
+ * the error in *error when FsFindFirstW fails (ERROR_NO_MORE_FILES: an empty folder, 0 returned)
+ */
+static int list_names(const Plugin* p, const WCHAR* path, WCHAR* names, size_t cap, DWORD* error) {
+    WIN32_FIND_DATAW fd;
+    names[0] = L'\0';
+    SetLastError(0);
+    HANDLE h = find_first(p, path, &fd);
+    if (error) *error = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    if (h == INVALID_HANDLE_VALUE) return error && *error == ERROR_NO_MORE_FILES ? 0 : -1;
+    int n = 0;
+    do {
+        wcscat_s(names, cap, fd.cFileName);
+        wcscat_s(names, cap, L"|");
+        n++;
+    } while (p->find_next_w(h, &fd));
+    p->find_close(h);
+    return n;
+}
+
+/* The entry `name` of the listing of `path` into *out */
+static BOOL find_entry(const Plugin* p, const WCHAR* path, const WCHAR* name, WIN32_FIND_DATAW* out) {
+    WIN32_FIND_DATAW fd;
+    HANDLE h = find_first(p, path, &fd);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    BOOL found = FALSE;
+    do {
+        if (wcscmp(fd.cFileName, name) == 0) {
+            *out  = fd;
+            found = TRUE;
+            break;
+        }
+    } while (p->find_next_w(h, &fd));
+    p->find_close(h);
+    return found;
+}
+
+/* FsGetFileW as Total Commander calls it for an entry it listed (`item` NULL: no RemoteInfo) */
+static int get_file(const Plugin* p, const WCHAR* remote, const WCHAR* local, int flags, const WIN32_FIND_DATAW* item) {
+    WCHAR r[MAX_PATH * 2], l[MAX_PATH * 2];
+    wcscpy_s(r, _countof(r), remote);
+    wcscpy_s(l, _countof(l), local);
+    RemoteInfo ri;
+    if (item) {
+        ri.SizeLow       = item->nFileSizeLow;
+        ri.SizeHigh      = item->nFileSizeHigh;
+        ri.LastWriteTime = item->ftLastWriteTime;
+        ri.Attr          = (int)item->dwFileAttributes;
+    }
+    return p->get_file_w(r, l, flags, item ? &ri : NULL);
+}
+
+static int execute(const Plugin* p, WCHAR* remote, const WCHAR* verb) {
+    WCHAR v[64];
+    wcscpy_s(v, _countof(v), verb);
+    return p->execute_w(NULL, remote, v);
+}
+
+/* Scenario A: TCRcloneBrowser.ini sits next to the DLL (no per-user INI) */
+static void test_primary_ini_next_to_dll(void) {
+    WCHAR dir[MAX_PATH], ini[MAX_PATH], conf[MAX_PATH];
+    EXPECT_TRUE(make_unique_dir(L"rclone_dll_primary", dir, MAX_PATH), "Create plugin directory");
+    swprintf_s(ini, MAX_PATH, L"%ls\\TCRcloneBrowser.ini", dir);
+    swprintf_s(conf, MAX_PATH, L"%ls\\a.conf", dir);
+    EXPECT_TRUE(write_file(conf, ""), "Write a configuration file");
+    EXPECT_TRUE(write_file(ini, "[Configs]\r\nAlpha=a.conf\r\nBeta=a.conf\r\n"), "Write INI");
+
+    Plugin p;
+    EXPECT_TRUE(load_plugin_copy(dir, &p), "Load plugin copy with every entry point");
+
+    char root_name[64] = {0};
+    p.get_root_name(root_name, (int)sizeof(root_name));
+    EXPECT_TRUE(strcmp(root_name, "TCRcloneBrowser") == 0, "Default root name");
+    char tiny[5] = {'x', 'x', 'x', 'x', 'x'};
+    p.get_root_name(tiny, (int)sizeof(tiny));
+    EXPECT_TRUE(strcmp(tiny, "TCRc") == 0, "Root name truncated and terminated for small buffers");
+
+    EXPECT_TRUE(p.init_w(1, NULL, NULL, NULL) == 0, "FsInitW returns 0");
+
+    WIN32_FIND_DATAW fd;
+    HANDLE h = find_first(&p, L"\\", &fd);
+    EXPECT_TRUE(h != INVALID_HANDLE_VALUE, "Root enumeration starts");
+    EXPECT_WSTR_EQ(fd.cFileName, L"Alpha", "First alias, no forget entry while no password is cached");
+    EXPECT_TRUE((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0, "Alias is a directory");
+    EXPECT_TRUE(p.find_next_w(h, &fd), "Second alias available");
+    EXPECT_WSTR_EQ(fd.cFileName, L"Beta", "Second alias");
+    EXPECT_TRUE(!p.find_next_w(h, &fd), "End of list");
+    EXPECT_TRUE(p.find_close(h) == 0, "FsFindClose returns 0");
+
+    /* Two simultaneous enumerations (both panels) keep independent state */
+    WIN32_FIND_DATAW fd2;
+    HANDLE h1 = find_first(&p, L"\\", &fd);
+    HANDLE h2 = find_first(&p, L"\\", &fd2);
+    EXPECT_TRUE(h1 != INVALID_HANDLE_VALUE && h2 != INVALID_HANDLE_VALUE && h1 != h2, "Two live handles");
+    EXPECT_TRUE(p.find_next_w(h1, &fd), "Advance first handle");
+    EXPECT_WSTR_EQ(fd.cFileName, L"Beta", "First handle advanced");
+    EXPECT_TRUE(p.find_next_w(h2, &fd2), "Advance second handle");
+    EXPECT_WSTR_EQ(fd2.cFileName, L"Beta", "Second handle independent");
+    p.find_close(h1);
+    p.find_close(h2);
+
+    /* Unknown alias and the ANSI stub fail cleanly instead of crashing */
+    SetLastError(0);
+    EXPECT_TRUE(find_first(&p, L"\\NoSuchAlias", &fd) == INVALID_HANDLE_VALUE, "Unknown alias refused");
+    EXPECT_TRUE(GetLastError() == ERROR_PATH_NOT_FOUND, "Unknown alias sets ERROR_PATH_NOT_FOUND");
+    WIN32_FIND_DATAA fda;
+    char root_a[] = "\\";
+    EXPECT_TRUE(p.find_first(root_a, &fda) == INVALID_HANDLE_VALUE, "ANSI stub refuses to enumerate");
+    EXPECT_TRUE(p.find_close(INVALID_HANDLE_VALUE) == 0 && p.find_close(NULL) == 0, "FsFindClose tolerates invalid handles");
+
+    unload_plugin_copy(&p, dir);
+    DeleteFileW(ini);
+    DeleteFileW(conf);
+    RemoveDirectoryW(dir);
+}
+
+/* %APPDATA%\GHISLER of this test run (set up in main, so the developer's own INI is never read) */
+static WCHAR g_user_dir[MAX_PATH];
+
+/*
+ * Scenario B: the INI in Total Commander's settings folder (DefaultIniName from FsSetDefaultParams)
+ * wins over the per-user %APPDATA%\GHISLER\TCRcloneBrowser.ini, which wins over the INI next to the
+ * DLL; no INI is ever auto-created, and without one the root holds the default "DefaultConfig" folder.
+ */
+static void test_user_ini_overrides_plugin_ini(void) {
+    WCHAR dir[MAX_PATH], plug_ini[MAX_PATH], user_ini[MAX_PATH], tc_dir[MAX_PATH], tc_ini[MAX_PATH], conf[MAX_PATH];
+    EXPECT_TRUE(make_unique_dir(L"rclone_dll_userini", dir, MAX_PATH) &&
+                make_unique_dir(L"rclone_dll_tcconfig", tc_dir, MAX_PATH), "Create directories");
+    swprintf_s(plug_ini, MAX_PATH, L"%ls\\TCRcloneBrowser.ini", dir);
+    swprintf_s(user_ini, MAX_PATH, L"%ls\\TCRcloneBrowser.ini", g_user_dir);
+    swprintf_s(tc_ini, MAX_PATH, L"%ls\\TCRcloneBrowser.ini", tc_dir);
+    swprintf_s(conf, MAX_PATH, L"%ls\\x.conf", dir);
+    EXPECT_TRUE(write_file(conf, ""), "Write a configuration file");
+    DeleteFileW(plug_ini);
+    DeleteFileW(user_ini);
+
+    Plugin p;
+    EXPECT_TRUE(load_plugin_copy(dir, &p), "Load plugin copy");
+
+    /* Total Commander's settings folder elsewhere than %APPDATA%\GHISLER, e.g. a portable install */
+    DefaultParams dps;
+    memset(&dps, 0, sizeof(dps));
+    dps.size = (int)sizeof(dps);
+    WideCharToMultiByte(CP_ACP, 0, tc_dir, -1, dps.DefaultIniName, (int)sizeof(dps.DefaultIniName), NULL, NULL);
+    strcat_s(dps.DefaultIniName, sizeof(dps.DefaultIniName), "\\wincmd.ini");
+    p.init_w(1, NULL, NULL, NULL);
+    p.set_default_params(&dps);
+
+    WCHAR names[512];
+    EXPECT_TRUE(list_names(&p, L"\\", names, _countof(names), NULL) == 1 && wcscmp(names, L"DefaultConfig|") == 0,
+                "No INI in any of the three folders -> the one folder of rclone's own configuration file");
+    EXPECT_TRUE(GetFileAttributesW(plug_ini) == INVALID_FILE_ATTRIBUTES &&
+                GetFileAttributesW(user_ini) == INVALID_FILE_ATTRIBUTES &&
+                GetFileAttributesW(tc_ini) == INVALID_FILE_ATTRIBUTES,
+                "No INI file is auto-created on disk");
+
+    /* An INI next to the DLL is used while there is no per-user one */
+    EXPECT_TRUE(write_file(plug_ini, "[Configs]\r\nShipped=x.conf\r\n"), "Write plugin-directory INI");
+    EXPECT_TRUE(list_names(&p, L"\\", names, _countof(names), NULL) == 1 && wcscmp(names, L"Shipped|") == 0,
+                "Alias from the plugin-directory INI");
+
+    /* A per-user INI appearing later takes over in full on the next listing, without a reload */
+    EXPECT_TRUE(write_file(user_ini, "[Configs]\r\nPersonal=x.conf\r\n"), "Write per-user INI");
+    EXPECT_TRUE(list_names(&p, L"\\", names, _countof(names), NULL) == 1 && wcscmp(names, L"Personal|") == 0,
+                "Alias from the per-user INI; the plugin-directory INI is not merged in");
+
+    /* An INI next to wincmd.ini takes over from both, also without a reload */
+    EXPECT_TRUE(write_file(tc_ini, "[Configs]\r\nFromDefaultIniName=x.conf\r\n"), "Write INI next to wincmd.ini");
+    EXPECT_TRUE(list_names(&p, L"\\", names, _countof(names), NULL) == 1 &&
+                    wcscmp(names, L"FromDefaultIniName|") == 0,
+                "Alias from the INI next to wincmd.ini; the per-user INI is not merged in");
+    EXPECT_TRUE(DeleteFileW(tc_ini), "Remove the INI next to wincmd.ini");
+
+    /* RootName from the active INI is what the installer gets from FsGetDefRootName */
+    char root_name[64] = {0};
+    p.get_root_name(root_name, (int)sizeof(root_name));
+    EXPECT_TRUE(strcmp(root_name, "TCRcloneBrowser") == 0, "Default root name without RootName");
+    EXPECT_TRUE(write_file(user_ini, "[Settings]\r\nRootName=My Clouds\r\n[Configs]\r\nPersonal=x.conf\r\n"),
+                "Write per-user INI with RootName");
+    p.get_root_name(root_name, (int)sizeof(root_name));
+    EXPECT_TRUE(strcmp(root_name, "My Clouds") == 0, "Configured RootName reported by FsGetDefRootName");
+
+    unload_plugin_copy(&p, dir);
+    DeleteFileW(user_ini);
+    DeleteFileW(plug_ini);
+    DeleteFileW(tc_ini);
+    DeleteFileW(conf);
+    RemoveDirectoryW(dir);
+    RemoveDirectoryW(tc_dir);
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Total Commander's callbacks                                                                */
+/* ------------------------------------------------------------------------------------------ */
+
+#define FIXTURE_PASSWORD L"p@ss \"w0rd\" ü %PATH% 日本"
+
+static const WCHAR* g_e2e_password  = FIXTURE_PASSWORD; /* What a correct answer to the prompt is */
+static int   g_e2e_pwd_prompts      = 0;
+static int   g_e2e_msg_dialogs      = 0;
+static int   g_e2e_error_logs       = 0;
+static BOOL  g_e2e_force_abort      = FALSE;
+static BOOL  g_e2e_abort_after_start = FALSE; /* abort once the transfer reports progress above 0 % */
+static int   g_e2e_pwd_mode         = 0; /* 0 = wrong once then correct, 1 = always correct, 2 = always wrong,
+                                           3 = user submits an empty password, 4 = user cancels the dialog,
+                                           5 = correct password with a trailing space once, then correct */
+static WCHAR g_e2e_last_prompt[512] = {0};
+static WCHAR g_e2e_last_title[512]  = {0};
+static WCHAR g_e2e_last_msg[4096]   = {0};
+static volatile LONG g_e2e_mt_failures = 0;
+
+static void reset_callbacks(int pwd_mode) {
+    g_e2e_pwd_mode       = pwd_mode;
+    g_e2e_pwd_prompts    = 0;
+    g_e2e_msg_dialogs    = 0;
+    g_e2e_error_logs     = 0;
+    g_e2e_force_abort    = FALSE;
+    g_e2e_abort_after_start = FALSE;
+    g_e2e_last_prompt[0] = L'\0';
+    g_e2e_last_title[0]  = L'\0';
+    g_e2e_last_msg[0]    = L'\0';
+}
+
+static int __stdcall e2e_progress_proc(int PluginNr, WCHAR* SourceName, WCHAR* TargetName, int PercentDone) {
+    (void)PluginNr;
+    (void)SourceName;
+    (void)TargetName;
+    if (g_e2e_abort_after_start && PercentDone > 0) return 1;
+    return g_e2e_force_abort ? 1 : 0;
+}
+
+/*
+ * Everything the plugin logged through LogProc other than important errors, one "<MsgType>:<text>"
+ * line each. LogProc is also called from the thread pool, hence the lock.
+ */
+static WCHAR   g_e2e_conn_log[1 << 16];
+static SRWLOCK g_e2e_conn_log_lock = SRWLOCK_INIT;
+
+static void __stdcall e2e_log_proc(int PluginNr, int MsgType, WCHAR* LogString) {
+    (void)PluginNr;
+    if (MsgType == MSGTYPE_IMPORTANTERROR && LogString) {
+        g_e2e_error_logs++;
+    } else if (LogString) {
+        WCHAR line[1100];
+        _snwprintf_s(line, _countof(line), _TRUNCATE, L"%d:%ls\n", MsgType, LogString);
+        AcquireSRWLockExclusive(&g_e2e_conn_log_lock);
+        if (wcslen(g_e2e_conn_log) + wcslen(line) < _countof(g_e2e_conn_log)) {
+            wcscat_s(g_e2e_conn_log, _countof(g_e2e_conn_log), line);
+        }
+        ReleaseSRWLockExclusive(&g_e2e_conn_log_lock);
+    }
+}
+
+/* Number of times `text` occurs in what LogProc received */
+static int conn_log_count(const WCHAR* text) {
+    int n = 0;
+    AcquireSRWLockShared(&g_e2e_conn_log_lock);
+    for (const WCHAR* p = g_e2e_conn_log; (p = wcsstr(p, text)) != NULL; p++) n++;
+    ReleaseSRWLockShared(&g_e2e_conn_log_lock);
+    return n;
+}
+
+static BOOL __stdcall e2e_request_proc(int PluginNr, int RequestType, WCHAR* CustomTitle, WCHAR* CustomText,
+                                       WCHAR* ReturnedText, int maxlen) {
+    (void)PluginNr;
+    if (RequestType == RT_Password) {
+        g_e2e_pwd_prompts++;
+        wcsncpy_s(g_e2e_last_title, _countof(g_e2e_last_title), CustomTitle ? CustomTitle : L"", _TRUNCATE);
+        wcsncpy_s(g_e2e_last_prompt, _countof(g_e2e_last_prompt), CustomText ? CustomText : L"", _TRUNCATE);
+        if (g_e2e_pwd_mode == 3) {
+            ReturnedText[0] = L'\0';
+            return TRUE;
+        }
+        if (g_e2e_pwd_mode == 4) return FALSE;
+        if (g_e2e_pwd_mode == 5 && g_e2e_pwd_prompts == 1) {
+            _snwprintf_s(ReturnedText, (size_t)maxlen, _TRUNCATE, L"%ls ", g_e2e_password);
+            return TRUE;
+        }
+        if ((g_e2e_pwd_mode == 0 && g_e2e_pwd_prompts == 1) || g_e2e_pwd_mode == 2) {
+            wcsncpy_s(ReturnedText, (size_t)maxlen, g_e2e_pwd_mode == 2 ? L"always_wrong" : L"wrong_first_attempt",
+                      _TRUNCATE);
+            return TRUE;
+        }
+        wcsncpy_s(ReturnedText, (size_t)maxlen, g_e2e_password, _TRUNCATE);
+        return TRUE;
+    }
+    if (RequestType == RT_MsgOK) {
+        g_e2e_msg_dialogs++;
+        wcsncpy_s(g_e2e_last_msg, _countof(g_e2e_last_msg), CustomText ? CustomText : L"", _TRUNCATE);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void init_with_callbacks(const Plugin* p) {
+    p->init_w(7, (void*)e2e_progress_proc, (void*)e2e_log_proc, (void*)e2e_request_proc);
+}
+
+/* TRUE when the root starts with the forget entry (named `expected_name`, when given) */
+static BOOL root_has_forget_entry(const Plugin* p, const WCHAR* expected_name) {
+    WIN32_FIND_DATAW fd;
+    HANDLE h = find_first(p, L"\\", &fd);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    BOOL has = wcsncmp(fd.cFileName, L"\U0001F5D1", 2) == 0;
+    BOOL matches = !expected_name || (has && wcscmp(fd.cFileName, expected_name) == 0);
+    p->find_close(h);
+    return expected_name ? matches : has;
+}
+
+/* Worker for the concurrency scenario: lists one folder a few times and counts failures */
+typedef struct {
+    const Plugin* plugin;
+    const WCHAR*  path;
+    int expected;
+} MtJob;
+
+static DWORD WINAPI mt_list_worker(LPVOID param) {
+    const MtJob* job = (const MtJob*)param;
+    for (int i = 0; i < 3; ++i) {
+        WCHAR names[2048];
+        if (list_names(job->plugin, job->path, names, _countof(names), NULL) != job->expected) {
+            InterlockedIncrement(&g_e2e_mt_failures);
+        }
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* The plugin with the fake rclone                                                            */
+/* ------------------------------------------------------------------------------------------ */
+
+typedef struct {
+    WCHAR dir[MAX_PATH];
+    WCHAR ini[MAX_PATH];
+    WCHAR plugin_log[MAX_PATH];
+    WCHAR rclone_log[MAX_PATH]; /* One line per fake rclone run (FAKE_RCLONE_LOG) */
+    WCHAR local[MAX_PATH];      /* A copy target */
+    Plugin p;
+} FakeSetup;
+
+/* The INI of the fake scenarios; `settings` goes into [Settings] */
+static BOOL write_fake_ini(const FakeSetup* s, const WCHAR* settings) {
+    return write_utf8(s->ini,
+                      L"[Settings]\r\nRclonePath=%ls\r\n%ls\r\n"
+                      L"[Logging]\r\nLogPath=%ls\r\n"
+                      L"[Configs]\r\nPlain=plain.conf\r\nEnc=enc.conf\r\nPwCmd=enc.conf\r\n"
+                      L"BadSetting=plain.conf\r\n"
+                      L"[Config: PwCmd]\r\nPasswordCommand=pw.cmd\r\n"
+                      L"[Config: BadSetting]\r\nPasswordCommand=%%TCRB_E2E_UNSET%%\r\n",
+                      g_fake_rclone, settings, s->plugin_log);
+}
+
+static BOOL fake_setup(FakeSetup* s, const WCHAR* tag) {
+    memset(s, 0, sizeof(*s));
+    if (!make_unique_dir(tag, s->dir, MAX_PATH)) return FALSE;
+    swprintf_s(s->ini, MAX_PATH, L"%ls\\TCRcloneBrowser.ini", s->dir);
+    swprintf_s(s->plugin_log, MAX_PATH, L"%ls\\plugin.log", s->dir);
+    swprintf_s(s->rclone_log, MAX_PATH, L"%ls\\rclone-runs.log", s->dir);
+    swprintf_s(s->local, MAX_PATH, L"%ls\\copy.txt", s->dir);
+    WCHAR path[MAX_PATH];
+    static const WCHAR* const files[] = {L"plain.conf", L"enc.conf", L"pw.cmd"};
+    for (size_t i = 0; i < _countof(files); ++i) {
+        swprintf_s(path, MAX_PATH, L"%ls\\%ls", s->dir, files[i]);
+        if (!write_file(path, "")) return FALSE;
+    }
+    SetEnvironmentVariableW(L"TCRB_E2E_UNSET", NULL);
+    if (!write_fake_ini(s, L"")) return FALSE;
+    SetEnvironmentVariableW(L"FAKE_RCLONE_LOG", s->rclone_log);
+    SetEnvironmentVariableW(L"FAKE_RCLONE_PASSWORD", NULL);
+    if (!load_plugin_copy(s->dir, &s->p)) return FALSE;
+    reset_callbacks(1);
+    init_with_callbacks(&s->p);
+    return TRUE;
+}
+
+static void fake_teardown(FakeSetup* s) {
+    unload_plugin_copy(&s->p, s->dir);
+    SetEnvironmentVariableW(L"FAKE_RCLONE_LOG", NULL);
+    SetEnvironmentVariableW(L"FAKE_RCLONE_PASSWORD", NULL);
+    delete_tree(s->dir);
+}
+
+/* Listing and copying from an unencrypted configuration */
+static void fake_browse_and_copy(FakeSetup* s) {
+    const Plugin* p = &s->p;
+    WCHAR names[2048];
+    DWORD error = 0;
+    reset_callbacks(1);
+
+    EXPECT_TRUE(list_names(p, L"\\", names, _countof(names), NULL) == 4 &&
+                    wcscmp(names, L"Plain|Enc|PwCmd|BadSetting|") == 0,
+                "The configurations, in the INI's order");
+    EXPECT_TRUE(list_names(p, L"\\Plain", names, _countof(names), &error) == 3 &&
+                    wcscmp(names, L"fk|My Drive|čeština|") == 0,
+                "The remotes from the file; one from the environment and an unusable name left out");
+    EXPECT_TRUE(g_e2e_pwd_prompts == 0 && g_e2e_msg_dialogs == 0, "No prompt, no message");
+    EXPECT_TRUE(conn_log_count(L"1:CONNECT \\") == 1, "The connection is announced once");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\dir", names, _countof(names), NULL) == 5 &&
+                    wcscmp(names, L"dir|a.txt|empty.txt|doc|日本 \"q\".txt|") == 0,
+                "A folder of a remote");
+    WIN32_FIND_DATAW item;
+    EXPECT_TRUE(find_entry(p, L"\\Plain\\fk\\dir", L"a.txt", &item) && item.nFileSizeLow == 5 &&
+                    (item.dwFileAttributes & FILE_ATTRIBUTE_READONLY),
+                "A file, read-only");
+    EXPECT_TRUE(find_entry(p, L"\\Plain", L"fk", &item) && item.ftLastWriteTime.dwHighDateTime == 0xFFFFFFFF &&
+                    item.ftLastWriteTime.dwLowDateTime == 0xFFFFFFFE,
+                "A remote is a folder without a date");
+
+    /* Copying a file just listed takes its kind from the listing: `cat` only, no `lsjson --stat` */
+    find_entry(p, L"\\Plain\\fk\\dir", L"a.txt", &item);
+    int runs = count_lines(s->rclone_log), stats = count_in_file(s->rclone_log, "--stat");
+    DeleteFileW(s->local);
+    EXPECT_TRUE(get_file(p, L"\\Plain\\fk\\dir\\a.txt", s->local, 0, &item) == FS_FILE_OK && file_is(s->local, "hello"),
+                "F5 of a listed file");
+    EXPECT_TRUE(count_lines(s->rclone_log) == runs + 1 && count_in_file(s->rclone_log, "--stat") == stats,
+                "One rclone run (cat): the listing said it is a file");
+    WIN32_FILE_ATTRIBUTE_DATA attr;
+    SYSTEMTIME st;
+    EXPECT_TRUE(GetFileAttributesExW(s->local, GetFileExInfoStandard, &attr) &&
+                    FileTimeToSystemTime(&attr.ftLastWriteTime, &st) && st.wYear == 2026 && st.wMonth == 12 &&
+                    st.wDay == 20 && st.wHour == 8 && st.wMinute == 30 && st.wMilliseconds == 500,
+                "The copy has the remote file's time");
+    EXPECT_TRUE(get_file(p, L"\\Plain\\fk\\dir\\a.txt", s->local, 0, &item) == FS_FILE_EXISTS,
+                "An existing target is reported first, as Total Commander expects");
+    EXPECT_TRUE(get_file(p, L"\\Plain\\fk\\dir\\empty.txt", s->local, FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_OK &&
+                    file_is(s->local, ""),
+                "Overwritten when Total Commander asks for it");
+
+    /* Without a listing the kind comes from `lsjson --stat` */
+    EXPECT_TRUE(get_file(p, L"\\Plain\\fk\\ok", s->local, FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_OK &&
+                    file_is(s->local, "hello") && count_in_file(s->rclone_log, "--stat") == stats + 1,
+                "A file not listed before is checked with lsjson --stat");
+
+    /* A folder is never copied as a file: `rclone cat` of a folder would write all its files into one */
+    DeleteFileW(s->local);
+    WIN32_FIND_DATAW folder;
+    EXPECT_TRUE(find_entry(p, L"\\Plain\\fk\\dir", L"dir", &folder), "A folder entry");
+    EXPECT_TRUE(get_file(p, L"\\Plain\\fk\\dir\\dir", s->local, 0, &folder) == FS_FILE_NOTSUPPORTED,
+                "A folder entry is no file");
+    EXPECT_TRUE(get_file(p, L"\\Plain\\fk\\dir", s->local, 0, NULL) == FS_FILE_NOTFOUND &&
+                    GetFileAttributesW(s->local) == INVALID_FILE_ATTRIBUTES,
+                "A folder that rclone stats as one is not copied");
+    EXPECT_TRUE(get_file(p, L"\\Plain\\fk", s->local, 0, NULL) == FS_FILE_NOTFOUND, "A remote is no file");
+    EXPECT_TRUE(get_file(p, L"\\Plain\\fk\\dir\\a.txt", s->local, FS_COPYFLAGS_MOVE, NULL) == FS_FILE_NOTSUPPORTED &&
+                    get_file(p, L"\\Plain\\fk\\dir\\a.txt", s->local, FS_COPYFLAGS_RESUME, NULL) == FS_FILE_NOTSUPPORTED,
+                "Move and resume are refused: the plugin never changes a remote");
+    WCHAR stream[MAX_PATH];
+    swprintf_s(stream, MAX_PATH, L"%ls\\a:b", s->dir);
+    EXPECT_TRUE(get_file(p, L"\\Plain\\fk\\ok", stream, 0, NULL) == FS_FILE_WRITEERROR,
+                "A remote name Windows reads as a stream is not written");
+
+    /* rclone lists a file given as the path as the file itself */
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\file", names, _countof(names), &error) == -1 &&
+                    error == ERROR_PATH_NOT_FOUND,
+                "A file is no folder");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\list-file", names, _countof(names), NULL) == 1 &&
+                    wcscmp(names, L"list-file|") == 0,
+                "A folder holding a file of its own name is one");
+
+    /* A folder entered again is shown from memory; one listed twice in a row (Ctrl+R) is read again */
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\dir", names, _countof(names), NULL) == 5 &&
+                    list_names(p, L"\\Plain\\fk\\dir", names, _countof(names), NULL) == 5,
+                "A folder listed, then refreshed");
+    runs            = count_lines(s->rclone_log);
+    int from_memory = conn_log_count(L"shown from memory");
+    EXPECT_TRUE(list_names(p, L"\\Plain", names, _countof(names), NULL) == 3 && count_lines(s->rclone_log) == runs + 1,
+                "Up to the remotes");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\dir", names, _countof(names), NULL) == 5 &&
+                    wcscmp(names, L"dir|a.txt|empty.txt|doc|日本 \"q\".txt|") == 0 &&
+                    count_lines(s->rclone_log) == runs + 1 && conn_log_count(L"shown from memory") == from_memory + 1,
+                "Back in: the same listing from memory, rclone not run");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\dir", names, _countof(names), NULL) == 5 &&
+                    count_lines(s->rclone_log) == runs + 2,
+                "Ctrl+R (the same folder again): read by rclone");
+    EXPECT_TRUE(write_fake_ini(s, L"ListingCacheSeconds=0"), "Turn the listing cache off");
+    runs = count_lines(s->rclone_log);
+    EXPECT_TRUE(list_names(p, L"\\Plain", names, _countof(names), NULL) == 3 &&
+                    list_names(p, L"\\Plain\\fk\\dir", names, _countof(names), NULL) == 5 &&
+                    count_lines(s->rclone_log) == runs + 2,
+                "ListingCacheSeconds=0: every folder read by rclone");
+    EXPECT_TRUE(write_fake_ini(s, L""), "Listing cache back on");
+
+    /* Failures */
+    reset_callbacks(1);
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\missing", names, _countof(names), &error) == -1 &&
+                    error == ERROR_PATH_NOT_FOUND && g_e2e_msg_dialogs == 0,
+                "A missing folder: ERROR_PATH_NOT_FOUND, no message");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\nosuch", names, _countof(names), &error) == -1 &&
+                    error == ERROR_PATH_NOT_FOUND && g_e2e_msg_dialogs == 0,
+                "A remote not in the file");
+    runs = count_lines(s->rclone_log);
+    EXPECT_TRUE(list_names(p, L"\\Plain\\:local", names, _countof(names), &error) == -1 &&
+                    error == ERROR_INVALID_NAME && list_names(p, L"\\Plain\\f,x=y", names, _countof(names), &error) == -1 &&
+                    count_lines(s->rclone_log) == runs,
+                "On-the-fly remotes and connection strings never reach rclone");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\fail", names, _countof(names), &error) == -1 && error == ERROR_GEN_FAILURE &&
+                    g_e2e_msg_dialogs == 1 && g_e2e_error_logs == 1 &&
+                    wcscmp(g_e2e_last_msg, L"[Plain] Failed to cat: permission denied") == 0,
+                "rclone's error is shown with the configuration's alias, and logged as an important error");
+    EXPECT_TRUE(write_file(s->local, "keep"), "A target to keep");
+    EXPECT_TRUE(get_file(p, L"\\Plain\\fk\\partial", s->local, FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_READERROR &&
+                    file_is(s->local, "keep"),
+                "A copy rclone fails keeps the old target");
+    g_e2e_abort_after_start = TRUE;
+    EXPECT_TRUE(get_file(p, L"\\Plain\\fk\\slow", s->local, FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_USERABORT &&
+                    file_is(s->local, "keep"),
+                "ESC during a copy keeps the old target");
+    g_e2e_abort_after_start = FALSE;
+
+    /* An unusable setting is reported before rclone is started at all */
+    reset_callbacks(1);
+    runs = count_lines(s->rclone_log);
+    EXPECT_TRUE(list_names(p, L"\\BadSetting", names, _countof(names), &error) == -1 && error == ERROR_ACCESS_DENIED &&
+                    g_e2e_msg_dialogs == 1 && wcsstr(g_e2e_last_msg, L"PasswordCommand=%TCRB_E2E_UNSET%") &&
+                    wcsstr(g_e2e_last_msg, L"not set") && count_lines(s->rclone_log) == runs,
+                "A PasswordCommand naming an unset variable is shown, rclone is not run");
+
+    /* Verbs */
+    WCHAR remote[MAX_PATH];
+    wcscpy_s(remote, MAX_PATH, L"\\Plain\\fk\\dir\\a.txt");
+    EXPECT_TRUE(execute(p, remote, L"open") == FS_EXEC_YOURSELF, "Enter on a file: Total Commander copies and opens it");
+    EXPECT_TRUE(execute(p, remote, L"MODE I") == FS_EXEC_OK && execute(p, remote, L"chmod 777") == FS_EXEC_ERROR,
+                "The transfer mode is accepted; other commands are not");
+    reset_callbacks(1);
+    wcscpy_s(remote, MAX_PATH, L"\\PwCmd");
+    EXPECT_TRUE(execute(p, remote, L"properties") == FS_EXEC_OK && g_e2e_msg_dialogs == 1 &&
+                    wcsstr(g_e2e_last_msg, L"rclone configuration 'PwCmd'") && wcsstr(g_e2e_last_msg, L"enc.conf") &&
+                    wcsstr(g_e2e_last_msg, L"from the command ") && wcsstr(g_e2e_last_msg, L"pw.cmd\""),
+                "Alt+Enter on a configuration names its file and how its password is given");
+
+    /* Several panels and threads at once */
+    g_e2e_mt_failures = 0;
+    MtJob job = {p, L"\\Plain\\fk\\dir", 5};
+    HANDLE threads[4];
+    for (int i = 0; i < 4; ++i) threads[i] = CreateThread(NULL, 0, mt_list_worker, &job, 0, NULL);
+    WaitForMultipleObjects(4, threads, TRUE, 60000);
+    for (int i = 0; i < 4; ++i) CloseHandle(threads[i]);
+    EXPECT_TRUE(g_e2e_mt_failures == 0, "Four threads listing at once");
+}
+
+/* An encrypted configuration: the prompt, the remembered password and forgetting it */
+static void fake_encrypted(FakeSetup* s) {
+    const Plugin* p = &s->p;
+    WCHAR names[2048], remote[MAX_PATH];
+    DWORD error = 0;
+    SetEnvironmentVariableW(L"FAKE_RCLONE_PASSWORD", FIXTURE_PASSWORD);
+
+    reset_callbacks(0);
+    EXPECT_TRUE(list_names(p, L"\\Enc", names, _countof(names), NULL) == 3, "Listed after the right password");
+    EXPECT_TRUE(g_e2e_pwd_prompts == 2 && g_e2e_msg_dialogs == 0, "Asked twice: the first answer was wrong");
+    EXPECT_WSTR_EQ(g_e2e_last_title, L"Enc - rclone config password", "The alias is in the dialog's title");
+    EXPECT_TRUE(wcsncmp(g_e2e_last_prompt, L"Wrong password.", 15) == 0, "The second prompt says the first was wrong");
+    EXPECT_TRUE(root_has_forget_entry(p, L"\U0001F5D1 Forget 1 Password"), "The root offers to forget it");
+    EXPECT_TRUE(conn_log_count(L"[Enc] Password accepted") == 1 && conn_log_count(L"[Enc] Password refused by rclone") == 1,
+                "The connection log says what happened");
+    reset_callbacks(2);
+    EXPECT_TRUE(list_names(p, L"\\Enc\\fk\\dir", names, _countof(names), NULL) == 5 && g_e2e_pwd_prompts == 0,
+                "Remembered: no prompt");
+    EXPECT_TRUE(get_file(p, L"\\Enc\\fk\\dir\\a.txt", s->local, FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_OK &&
+                    file_is(s->local, "hello") && g_e2e_pwd_prompts == 0,
+                "A copy uses it too");
+    wcscpy_s(remote, MAX_PATH, L"\\Enc");
+    reset_callbacks(1);
+    EXPECT_TRUE(execute(p, remote, L"properties") == FS_EXEC_OK && wcsstr(g_e2e_last_msg, L"entered, remembered"),
+                "Alt+Enter tells that a password is remembered");
+
+    /* The forget entry */
+    wcscpy_s(remote, MAX_PATH, L"\\\U0001F5D1 Forget 1 Password");
+    reset_callbacks(1);
+    EXPECT_TRUE(execute(p, remote, L"open") == FS_EXEC_SYMLINK && wcscmp(remote, L"\\") == 0 &&
+                    wcscmp(g_e2e_last_msg, L"Forgot 1 remembered configuration password.") == 0,
+                "Enter on the forget entry forgets and goes back to the root");
+    EXPECT_TRUE(!root_has_forget_entry(p, NULL), "No forget entry afterwards");
+    EXPECT_TRUE(list_names(p, L"\\Enc", names, _countof(names), NULL) == 3 && g_e2e_pwd_prompts == 1,
+                "Asked again after forgetting");
+
+    /* A trailing space is pointed out */
+    wcscpy_s(remote, MAX_PATH, L"\\\U0001F5D1 Forget 1 Password");
+    execute(p, remote, L"open");
+    reset_callbacks(5);
+    EXPECT_TRUE(list_names(p, L"\\Enc", names, _countof(names), NULL) == 3 && g_e2e_pwd_prompts == 2 &&
+                    wcsstr(g_e2e_last_prompt, L"ends with a space"),
+                "A refused password with a trailing space: the retry prompt says so");
+
+    /* Cancel and an empty answer */
+    wcscpy_s(remote, MAX_PATH, L"\\\U0001F5D1 Forget 1 Password");
+    execute(p, remote, L"open");
+    reset_callbacks(4);
+    EXPECT_TRUE(list_names(p, L"\\Enc", names, _countof(names), &error) == -1 && error == ERROR_CANCELLED &&
+                    g_e2e_pwd_prompts == 1 && g_e2e_msg_dialogs == 0,
+                "Cancelling the prompt cancels the listing, without a message");
+    reset_callbacks(3);
+    EXPECT_TRUE(get_file(p, L"\\Enc\\fk\\ok", s->local, FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_USERABORT &&
+                    g_e2e_pwd_prompts == 1,
+                "An empty password cancels a copy");
+
+    /* Always wrong: three attempts, then rclone's message */
+    reset_callbacks(2);
+    EXPECT_TRUE(list_names(p, L"\\Enc", names, _countof(names), &error) == -1 && error == ERROR_ACCESS_DENIED &&
+                    g_e2e_pwd_prompts == 3 && g_e2e_msg_dialogs == 1 && wcsstr(g_e2e_last_msg, L"[Enc] ") &&
+                    wcsstr(g_e2e_last_msg, L"unable to decrypt configuration"),
+                "Three wrong passwords: refused with rclone's message");
+    EXPECT_TRUE(!root_has_forget_entry(p, NULL), "A refused password is not remembered");
+
+    /* A remembered password that stops working is forgotten */
+    reset_callbacks(1);
+    EXPECT_TRUE(list_names(p, L"\\Enc", names, _countof(names), NULL) == 3, "Remembered again");
+    SetEnvironmentVariableW(L"FAKE_RCLONE_PASSWORD", L"changed elsewhere");
+    reset_callbacks(1);
+    EXPECT_TRUE(list_names(p, L"\\Enc", names, _countof(names), &error) == -1 && error == ERROR_ACCESS_DENIED &&
+                    g_e2e_pwd_prompts == 3 &&
+                    conn_log_count(L"[Enc] The remembered password was refused by rclone and forgotten") == 1,
+                "The configuration's password changed: the remembered one is forgotten and asked for");
+    EXPECT_TRUE(!root_has_forget_entry(p, NULL), "Nothing remembered");
+    SetEnvironmentVariableW(L"FAKE_RCLONE_PASSWORD", FIXTURE_PASSWORD);
+
+    /* PasswordCommand: rclone runs it; the plugin never asks */
+    reset_callbacks(2);
+    EXPECT_TRUE(list_names(p, L"\\PwCmd", names, _countof(names), &error) == -1 && error == ERROR_ACCESS_DENIED &&
+                    g_e2e_pwd_prompts == 0,
+                "PasswordCommand: never a prompt (the fake rclone does not run the command)");
+    SetEnvironmentVariableW(L"FAKE_RCLONE_PASSWORD", NULL);
+    WCHAR expected[MAX_PATH * 2];
+    swprintf_s(expected, _countof(expected), L"[-][\"%ls\\pw.cmd\"][-][-]", s->dir);
+    char expected_a[MAX_PATH * 3];
+    WideCharToMultiByte(CP_ACP, 0, expected, -1, expected_a, (int)sizeof(expected_a), NULL, NULL);
+    EXPECT_TRUE(get_file(p, L"\\PwCmd\\fk\\env", s->local, FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_OK &&
+                    file_is(s->local, expected_a),
+                "rclone gets the command, quoted, in RCLONE_PASSWORD_COMMAND and no password");
+
+    /* Disconnect forgets everything */
+    SetEnvironmentVariableW(L"FAKE_RCLONE_PASSWORD", FIXTURE_PASSWORD);
+    reset_callbacks(1);
+    EXPECT_TRUE(list_names(p, L"\\Enc", names, _countof(names), NULL) == 3 && root_has_forget_entry(p, NULL),
+                "Remembered once more");
+    WCHAR root[] = L"\\";
+    EXPECT_TRUE(s->p.disconnect_w(root) && conn_log_count(L"2:DISCONNECT \\") == 1 && !root_has_forget_entry(p, NULL),
+                "Disconnect forgets the password and closes the connection");
+    EXPECT_TRUE(s->p.disconnect_w(root) && conn_log_count(L"2:DISCONNECT \\") == 1, "A second Disconnect does nothing");
+
+    /* PasswordTimeoutSeconds */
+    EXPECT_TRUE(write_fake_ini(s, L"PasswordTimeoutSeconds=1"), "A one-second password timeout");
+    reset_callbacks(1);
+    EXPECT_TRUE(list_names(p, L"\\Enc", names, _countof(names), NULL) == 3 && root_has_forget_entry(p, NULL),
+                "Remembered");
+    Sleep(2500);
+    EXPECT_TRUE(!root_has_forget_entry(p, NULL), "Forgotten after the timeout");
+    EXPECT_TRUE(write_fake_ini(s, L""), "Back to the default INI");
+    SetEnvironmentVariableW(L"FAKE_RCLONE_PASSWORD", NULL);
+
+    /* The diagnostic log never holds a password */
+    EXPECT_TRUE(count_in_file(s->plugin_log, "characters entered") > 0, "The log records the prompts");
+    EXPECT_TRUE(count_in_file_w(s->plugin_log, FIXTURE_PASSWORD) == 0 && count_in_file(s->plugin_log, "w0rd") == 0 &&
+                    count_in_file(s->plugin_log, "always_wrong") == 0 &&
+                    count_in_file(s->plugin_log, "wrong_first_attempt") == 0 &&
+                    count_in_file(s->plugin_log, "changed elsewhere") == 0 &&
+                    count_in_file(s->plugin_log, "not it") == 0,
+                "No password, right or wrong, typed or from a file, is in the log");
+    EXPECT_TRUE(count_in_file(s->rclone_log, "w0rd") == 0, "Nor on rclone's command line");
+}
+
+static void test_fake_rclone(void) {
+    static FakeSetup s;
+    EXPECT_TRUE(fake_setup(&s, L"rclone_dll_fake"), "Set up the plugin with the fake rclone");
+    fake_browse_and_copy(&s);
+    fake_encrypted(&s);
+    fake_teardown(&s);
+}
+
+/* rclone.exe missing, too old, or something else: refused before anything else is run */
+static void test_unusable_rclone(void) {
+    WCHAR dir[MAX_PATH], ini[MAX_PATH], exe[MAX_PATH], names[256];
+    DWORD error = 0;
+    EXPECT_TRUE(make_unique_dir(L"rclone_dll_old", dir, MAX_PATH), "Create plugin directory");
+    swprintf_s(ini, MAX_PATH, L"%ls\\TCRcloneBrowser.ini", dir);
+    Plugin p;
+    EXPECT_TRUE(load_plugin_copy(dir, &p), "Load plugin copy");
+    init_with_callbacks(&p);
+
+    reset_callbacks(1);
+    EXPECT_TRUE(write_file(ini, "[Settings]\r\nRclonePath=not-there.exe\r\n"), "RclonePath that is not there");
+    EXPECT_TRUE(list_names(&p, L"\\DefaultConfig", names, _countof(names), &error) == -1 && error == ERROR_ACCESS_DENIED &&
+                    g_e2e_msg_dialogs == 1 && wcsstr(g_e2e_last_msg, L"[DefaultConfig] RclonePath=not-there.exe") &&
+                    wcsstr(g_e2e_last_msg, L"neither in the plugin folder nor in PATH"),
+                "A missing rclone.exe is reported");
+
+    /* Copies of the fake under other names: the plugin remembers a version per file */
+    static const struct { const WCHAR* name; const WCHAR* var; const WCHAR* value; const WCHAR* message; } cases[] = {
+        {L"old.exe", L"FAKE_RCLONE_VERSION", L"1.75.0", L"is rclone 1.75.0. The plugin needs rclone 1.75.1 or newer"},
+        {L"other.exe", L"FAKE_RCLONE_VERSION_TEXT", L"1", L"does not report its version as rclone does"},
+    };
+    for (size_t i = 0; i < _countof(cases); ++i) {
+        swprintf_s(exe, MAX_PATH, L"%ls\\%ls", dir, cases[i].name);
+        EXPECT_TRUE(CopyFileW(g_fake_rclone, exe, FALSE), "Copy the fake rclone");
+        EXPECT_TRUE(write_utf8(ini, L"[Settings]\r\nRclonePath=%ls\r\n", cases[i].name), "Write INI");
+        SetEnvironmentVariableW(cases[i].var, cases[i].value);
+        reset_callbacks(1);
+        BOOL refused = list_names(&p, L"\\DefaultConfig", names, _countof(names), &error) == -1 && error == ERROR_ACCESS_DENIED;
+        SetEnvironmentVariableW(cases[i].var, NULL);
+        EXPECT_TRUE(refused && g_e2e_msg_dialogs == 1 && wcsstr(g_e2e_last_msg, cases[i].message) &&
+                        g_e2e_pwd_prompts == 0,
+                    "An unusable rclone is refused with the reason, before any prompt");
+    }
+    swprintf_s(exe, MAX_PATH, L"%ls\\old.exe", dir);
+    WCHAR local[MAX_PATH];
+    swprintf_s(local, MAX_PATH, L"%ls\\x.txt", dir);
+    EXPECT_TRUE(write_file(ini, "[Settings]\r\nRclonePath=old.exe\r\n"), "Write INI");
+    SetEnvironmentVariableW(L"FAKE_RCLONE_VERSION", L"1.75.0");
+    reset_callbacks(1);
+    int copied = get_file(&p, L"\\DefaultConfig\\fk\\ok", local, 0, NULL);
+    SetEnvironmentVariableW(L"FAKE_RCLONE_VERSION", NULL);
+    EXPECT_TRUE(copied == FS_FILE_READERROR && GetFileAttributesW(local) == INVALID_FILE_ATTRIBUTES &&
+                    wcsstr(g_e2e_last_msg, L"1.75.1"),
+                "An old rclone copies nothing either");
+
+    /* An rclone that hangs on `rclone version`: ESC ends the check, nothing else is started */
+    swprintf_s(exe, MAX_PATH, L"%ls\\hang.exe", dir);
+    EXPECT_TRUE(CopyFileW(g_fake_rclone, exe, FALSE), "Copy the fake rclone");
+    EXPECT_TRUE(write_file(ini, "[Settings]\r\nRclonePath=hang.exe\r\n"), "Write INI");
+    SetEnvironmentVariableW(L"FAKE_RCLONE_VERSION_HANG", L"1");
+    reset_callbacks(1);
+    g_e2e_force_abort  = TRUE;
+    ULONGLONG started  = GetTickCount64();
+    BOOL cancelled     = list_names(&p, L"\\DefaultConfig", names, _countof(names), &error) == -1 && error == ERROR_CANCELLED;
+    copied             = get_file(&p, L"\\DefaultConfig\\fk\\ok", local, 0, NULL);
+    ULONGLONG took     = GetTickCount64() - started;
+    g_e2e_force_abort  = FALSE;
+    SetEnvironmentVariableW(L"FAKE_RCLONE_VERSION_HANG", NULL);
+    EXPECT_TRUE(cancelled && copied == FS_FILE_USERABORT && took < 10000 && g_e2e_msg_dialogs == 0 &&
+                    GetFileAttributesW(local) == INVALID_FILE_ATTRIBUTES,
+                "ESC ends the version check of a listing and of a copy, without a message");
+
+    unload_plugin_copy(&p, dir);
+    delete_tree(dir);
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* The plugin with the real rclone                                                            */
+/* ------------------------------------------------------------------------------------------ */
+
+#define LIVE_PASSWORD L"live-pass 42"
+
+/* Runs `cmd` hidden and returns its exit code, or -1 */
+static int run_process(WCHAR* cmd) {
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) return -1;
+    CloseHandle(pi.hThread);
+    DWORD code = (DWORD)-1;
+    if (WaitForSingleObject(pi.hProcess, 120000) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    return (int)code;
+}
+
+/*
+ * tmp\rclone.exe with a local remote: a plain configuration file and an encrypted one, used with a
+ * typed password, a password command written in the INI and one taken from an environment
+ * variable, all in folders with spaces and non-ASCII
+ */
+static void test_live_rclone(void) {
+    WCHAR exe[MAX_PATH], cwd[MAX_PATH];
+    GetCurrentDirectoryW(MAX_PATH, cwd);
+    swprintf_s(exe, MAX_PATH, L"%ls\\tmp\\rclone.exe", cwd);
+    if (GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES) {
+        printf("[SKIP] test_live_rclone: no tmp\\rclone.exe\n");
+        return;
+    }
+    WCHAR dir[MAX_PATH], data[MAX_PATH], sub[MAX_PATH], file[MAX_PATH], plain[MAX_PATH], enc[MAX_PATH];
+    WCHAR pw_cmd[MAX_PATH], ini[MAX_PATH], local[MAX_PATH], log[MAX_PATH];
+    EXPECT_TRUE(make_unique_dir(L"rclone_dll_live é", dir, MAX_PATH), "Create plugin directory");
+    swprintf_s(data, MAX_PATH, L"%ls\\data", dir);
+    swprintf_s(sub, MAX_PATH, L"%ls\\sub dir", data);
+    swprintf_s(file, MAX_PATH, L"%ls\\日本 b.txt", sub);
+    swprintf_s(plain, MAX_PATH, L"%ls\\plain.conf", dir);
+    swprintf_s(enc, MAX_PATH, L"%ls\\enc.conf", dir);
+    swprintf_s(pw_cmd, MAX_PATH, L"%ls\\get pw.cmd", dir);
+    swprintf_s(ini, MAX_PATH, L"%ls\\TCRcloneBrowser.ini", dir);
+    swprintf_s(local, MAX_PATH, L"%ls\\copy.txt", dir);
+    swprintf_s(log, MAX_PATH, L"%ls\\plugin.log", dir);
+    CreateDirectoryW(data, NULL);
+    CreateDirectoryW(sub, NULL);
+    EXPECT_TRUE(write_file(file, "live data"), "Fixture file");
+    EXPECT_TRUE(write_utf8(plain, L"[loc]\ntype = local\n\n[data]\ntype = alias\nremote = loc:%ls\n", data) &&
+                    CopyFileW(plain, enc, FALSE),
+                "Configuration files");
+    EXPECT_TRUE(write_utf8(pw_cmd, L"@echo %ls\r\n", LIVE_PASSWORD), "Password command");
+
+    /* `rclone config encryption set` takes the new password from the password command */
+    WCHAR command[MAX_PATH * 3], quoted_cmd[MAX_PATH + 2];
+    swprintf_s(quoted_cmd, _countof(quoted_cmd), L"\"%ls\"", pw_cmd);
+    swprintf_s(command, _countof(command), L"\"%ls\" --config \"%ls\" config encryption set", exe, enc);
+    SetEnvironmentVariableW(L"RCLONE_PASSWORD_COMMAND", quoted_cmd);
+    int rc = run_process(command);
+    SetEnvironmentVariableW(L"RCLONE_PASSWORD_COMMAND", NULL);
+    if (rc != 0 || count_in_file(enc, "RCLONE_ENCRYPT_V0:") != 1) {
+        printf("[SKIP] test_live_rclone: this rclone cannot encrypt its configuration unattended\n");
+        delete_tree(dir);
+        return;
+    }
+    EXPECT_TRUE(write_utf8(ini,
+                           L"[Settings]\r\nRclonePath=%ls\r\n[Logging]\r\nLogPath=%ls\r\n"
+                           L"[Configs]\r\nPlain=plain.conf\r\nTyped=enc.conf\r\nInherited=enc.conf\r\nCommand=enc.conf\r\n"
+                           L"[Config: Inherited]\r\nPasswordCommand=%%TCRB_LIVE_PW_COMMAND%%\r\n"
+                           L"[Config: Command]\r\nPasswordCommand=get pw.cmd\r\n",
+                           exe, log),
+                "Write INI");
+
+    /* As a user's own RCLONE_PASSWORD_COMMAND, which the plugin takes over only when the INI says so */
+    SetEnvironmentVariableW(L"TCRB_LIVE_PW_COMMAND", quoted_cmd);
+
+    Plugin p;
+    EXPECT_TRUE(load_plugin_copy(dir, &p), "Load plugin copy");
+    init_with_callbacks(&p);
+    WCHAR names[2048];
+    DWORD error = 0;
+    reset_callbacks(1);
+    EXPECT_TRUE(list_names(&p, L"\\Plain", names, _countof(names), NULL) == 2 && wcscmp(names, L"loc|data|") == 0,
+                "The remotes of the live configuration");
+    EXPECT_TRUE(list_names(&p, L"\\Plain\\data", names, _countof(names), NULL) == 1 && wcscmp(names, L"sub dir|") == 0,
+                "A remote's root");
+    WIN32_FIND_DATAW item;
+    EXPECT_TRUE(find_entry(&p, L"\\Plain\\data\\sub dir", L"日本 b.txt", &item) && item.nFileSizeLow == 9,
+                "A non-ASCII file in a folder with a space");
+    EXPECT_TRUE(get_file(&p, L"\\Plain\\data\\sub dir\\日本 b.txt", local, 0, &item) == FS_FILE_OK &&
+                    file_is(local, "live data"),
+                "Copied");
+    EXPECT_TRUE(get_file(&p, L"\\Plain\\data\\sub dir", local, FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_NOTFOUND &&
+                    file_is(local, "live data"),
+                "A folder is not copied as a file");
+    EXPECT_TRUE(list_names(&p, L"\\Plain\\data\\sub dir\\日本 b.txt", names, _countof(names), &error) == -1 &&
+                    error == ERROR_PATH_NOT_FOUND,
+                "A file is no folder");
+    EXPECT_TRUE(list_names(&p, L"\\Plain\\data\\nothing", names, _countof(names), &error) == -1 &&
+                    error == ERROR_PATH_NOT_FOUND && g_e2e_msg_dialogs == 0,
+                "A missing folder");
+    EXPECT_TRUE(list_names(&p, L"\\Plain\\nosuch", names, _countof(names), &error) == -1 && error == ERROR_PATH_NOT_FOUND,
+                "A remote not in the file");
+
+    g_e2e_password = LIVE_PASSWORD;
+    reset_callbacks(0);
+    EXPECT_TRUE(list_names(&p, L"\\Typed\\data\\sub dir", names, _countof(names), NULL) == 1 && g_e2e_pwd_prompts == 2,
+                "Encrypted: asked, the wrong answer refused, the right one accepted");
+    DeleteFileW(local);
+    reset_callbacks(2);
+    EXPECT_TRUE(get_file(&p, L"\\Typed\\data\\sub dir\\日本 b.txt", local, 0, NULL) == FS_FILE_OK &&
+                    file_is(local, "live data") && g_e2e_pwd_prompts == 0,
+                "Copied with the remembered password");
+    EXPECT_TRUE(list_names(&p, L"\\Inherited\\data", names, _countof(names), NULL) == 1 && g_e2e_pwd_prompts == 0,
+                "Encrypted with PasswordCommand=%VARIABLE% (a command line from the environment)");
+    EXPECT_TRUE(list_names(&p, L"\\Command\\data", names, _countof(names), NULL) == 1 && g_e2e_pwd_prompts == 0,
+                "Encrypted with a PasswordCommand in a folder with a space");
+    g_e2e_password = FIXTURE_PASSWORD;
+    EXPECT_TRUE(count_in_file_w(log, LIVE_PASSWORD) == 0, "The log holds no password");
+
+    unload_plugin_copy(&p, dir);
+    SetEnvironmentVariableW(L"TCRB_LIVE_PW_COMMAND", NULL);
+    delete_tree(dir);
+}
+
+/* Fills `out` with `name` in the directory of this executable */
+static BOOL path_next_to_exe(const WCHAR* name, WCHAR* out, size_t cap) {
+    WCHAR exe[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return FALSE;
+    WCHAR* slash = wcsrchr(exe, L'\\');
+    if (!slash) return FALSE;
+    *slash = L'\0';
+    return swprintf_s(out, cap, L"%ls\\%ls", exe, name) > 0;
+}
+
+/*
+ * A test that hangs (a deadlock in the plugin, an rclone that never ends) must not keep a CI run
+ * waiting for hours without a word: when no check has finished for WATCHDOG_MINUTES, say which one
+ * finished last and what the connection log holds, and end the process. TerminateProcess, not
+ * exit(): a deadlock may hold the loader lock, which exit() would need for DLL_PROCESS_DETACH.
+ */
+#ifndef WATCHDOG_MINUTES
+#define WATCHDOG_MINUTES 10u
+#endif
+static DWORD WINAPI watchdog_thread(void* arg) {
+    (void)arg;
+    LONG seen       = -1;
+    ULONGLONG since = GetTickCount64();
+    for (;;) {
+        Sleep(5000);
+        LONG done = InterlockedCompareExchange(&g_checks_done, 0, 0);
+        if (done != seen) {
+            seen  = done;
+            since = GetTickCount64();
+            continue;
+        }
+        if (GetTickCount64() - since < WATCHDOG_MINUTES * 60000ull) continue;
+        printf("[FAIL] Watchdog: no check finished for %u minutes; the last one was %s:%ld: %s\n", WATCHDOG_MINUTES,
+               g_last_check_function, (long)g_last_check_line, g_last_check);
+        if (TryAcquireSRWLockShared(&g_e2e_conn_log_lock)) {
+            /* As UTF-8: printf("%ls") would stop at the first character the C locale cannot show */
+            static char tail[3000 * 3 + 1];
+            size_t len = wcslen(g_e2e_conn_log);
+            int n = WideCharToMultiByte(CP_UTF8, 0, g_e2e_conn_log + (len > 3000 ? len - 3000 : 0), -1, tail,
+                                        (int)sizeof(tail), NULL, NULL);
+            ReleaseSRWLockShared(&g_e2e_conn_log_lock);
+            printf("       End of the connection log:\n");
+            if (n > 1) fwrite(tail, 1, (size_t)n - 1, stdout);
+            printf("\n");
+        }
+        fflush(stdout);
+        TerminateProcess(GetCurrentProcess(), 3);
+    }
+}
+
+int main(void) {
+    /* No modal system dialog (crash, missing disk, failed start) may stop an unattended CI run */
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+#if defined(_DEBUG) && !defined(__SANITIZE_ADDRESS__)
+    /* Nor may a Debug CRT report: it goes to stderr (the plugin's own CRT does the same, see DllMain) */
+    _CrtSetReportMode(_CRT_WARN, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_WARN, _CRTDBG_FILE_STDERR);
+    _CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
+    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+#endif
+    HANDLE watchdog = CreateThread(NULL, 0, watchdog_thread, NULL, 0, NULL);
+    if (watchdog) CloseHandle(watchdog);
+    printf("Running TCRcloneBrowser plugin DLL tests...\n");
+    if (!path_next_to_exe(L"" RCLONE_WFX_FILE_NAME, g_plugin_dll, MAX_PATH) ||
+        !path_next_to_exe(L"fake_rclone.exe", g_fake_rclone, MAX_PATH) ||
+        !path_next_to_exe(L"pluginst.inf", g_pluginst_inf, MAX_PATH)) {
+        printf("[FAIL] Cannot determine the directory of this executable.\n");
+        return 1;
+    }
+    if (GetFileAttributesW(g_plugin_dll) == INVALID_FILE_ATTRIBUTES) {
+        printf("[SKIP] %ls not found: DLL tests skipped.\n", g_plugin_dll);
+        return 0;
+    }
+
+    /* Never pick up the developer's own %APPDATA%\GHISLER\TCRcloneBrowser.ini or rclone.conf */
+    WCHAR appdata_dir[MAX_PATH];
+    if (!make_unique_dir(L"rclone_dll_appdata", appdata_dir, MAX_PATH) ||
+        swprintf_s(g_user_dir, MAX_PATH, L"%ls\\GHISLER", appdata_dir) <= 0 ||
+        !(CreateDirectoryW(g_user_dir, NULL) || GetLastError() == ERROR_ALREADY_EXISTS) ||
+        !SetEnvironmentVariableW(L"APPDATA", appdata_dir)) {
+        printf("[FAIL] Cannot set up a temporary %%APPDATA%%.\n");
+        return 1;
+    }
+
+    test_export_surface();
+    test_primary_ini_next_to_dll();
+    test_user_ini_overrides_plugin_ini();
+    test_fake_rclone();
+    test_unusable_rclone();
+    test_live_rclone();
+
+    RemoveDirectoryW(g_user_dir);
+    RemoveDirectoryW(appdata_dir);
+
+    if (g_tests_failed == 0) {
+        printf("[PASS] All %d assertions succeeded.\n", g_tests_run);
+        return 0;
+    }
+    printf("[FAIL] %d of %d assertions failed.\n", g_tests_failed, g_tests_run);
+    return 1;
+}

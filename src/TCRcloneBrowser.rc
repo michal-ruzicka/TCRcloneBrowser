@@ -1,0 +1,51 @@
+/*
+ * Windows Resource Script for the rclone Total Commander WFX plugin (TCRcloneBrowser.wfx / TCRcloneBrowser.wfx64)
+ *
+ * 1. Icon resource (ID 1): Total Commander loads the FIRST icon resource (by index)
+ *    found in the WFX DLL and displays it next to "TCRcloneBrowser" in Network Neighborhood.
+ * 2. Version resource (VS_VERSION_INFO): displayed in Windows Explorer / Total Commander
+ *    file properties ("Details" tab).
+ */
+
+/* UTF-8 source: the copyright notice below contains non-ASCII characters */
+#pragma code_page(65001)
+
+#include <windows.h>
+#include "version.h"
+
+1 ICON "TCRcloneBrowser.ico"
+
+#ifdef _DEBUG
+#define VER_FILEFLAGS VS_FF_DEBUG
+#else
+#define VER_FILEFLAGS 0x0L
+#endif
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     RCLONE_WFX_VERSION_CSV
+PRODUCTVERSION  RCLONE_WFX_VERSION_CSV
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       VER_FILEFLAGS
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_DLL
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "Michal Růžička Hobby Development\0"
+            VALUE "FileDescription",  "TCRcloneBrowser – read-only rclone remote browser for Total Commander (WFX)\0"
+            VALUE "FileVersion",      RCLONE_WFX_VERSION_STR "\0"
+            VALUE "InternalName",     RCLONE_WFX_FILE_NAME "\0"
+            VALUE "LegalCopyright",   "Copyright (c) 2026 Pietro Partescano, 2026 Michal Růžička. Licensed under the MIT License.\0"
+            VALUE "OriginalFilename", RCLONE_WFX_FILE_NAME "\0"
+            VALUE "ProductName",      "TCRcloneBrowser\0"
+            VALUE "ProductVersion",   RCLONE_WFX_PRODUCT_VER "\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
