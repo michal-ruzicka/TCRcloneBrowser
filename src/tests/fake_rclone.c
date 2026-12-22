@@ -265,12 +265,13 @@ int main(int argc, char** argv) {
         }
     }
 
-    /* The subcommand: the first argument that is not an option (--config takes a value) */
+    /* The subcommand: the first argument that is not an option (the options the plugin gives a value) */
     const char* cmd = "";
     BOOL stat = FALSE;
     const char* target = NULL;
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--config") == 0) {
+        if (strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "--contimeout") == 0 ||
+            strcmp(argv[i], "--low-level-retries") == 0 || strcmp(argv[i], "--drive-export-formats") == 0) {
             i++;
         } else if (strcmp(argv[i], "--") == 0) {
             target = i + 1 < argc ? argv[i + 1] : NULL;

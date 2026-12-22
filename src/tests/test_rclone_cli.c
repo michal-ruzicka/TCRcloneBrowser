@@ -60,6 +60,7 @@ static const RcloneAccess* ACCESS(const WCHAR* config, const WCHAR* password, co
     access.config_path      = config;
     access.password         = password;
     access.password_command = command;
+    access.options          = NULL;
     return &access;
 }
 
@@ -99,6 +100,19 @@ static BOOL file_equals(const WCHAR* path, const char* text) {
     BOOL ok = ReadFile(h, buf, sizeof(buf), &got, NULL) && got == strlen(text) && memcmp(buf, text, got) == 0;
     CloseHandle(h);
     return ok;
+}
+
+/* TRUE when the file's first 8 KiB hold `text` */
+static BOOL file_contains(const WCHAR* path, const char* text) {
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    static char buf[8192];
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, buf, sizeof(buf) - 1, &got, NULL);
+    CloseHandle(h);
+    if (!ok) return FALSE;
+    buf[got] = '\0';
+    return strstr(buf, text) != NULL;
 }
 
 static BOOL write_text_file(const WCHAR* path, const char* content) {
@@ -222,6 +236,66 @@ static void test_exec_arguments_and_environment(void) {
     EXPECT_TRUE(res == RCLONE_OK && strcmp(out.output, "--ask-password=false|--use-json-log|cat|--|fk:args|") == 0,
                 "Without a configuration path rclone looks for its own");
     rclone_free_command_output(&out);
+
+    /* The plugin's settings: fixed options only, after the global ones */
+    static RcloneOptions all;
+    memset(&all, 0, sizeof(all));
+    all.server_modtime       = TRUE;
+    all.connect_timeout_s    = 10;
+    all.low_level_retries    = 0;
+    all.drive_skip_gdocs     = TRUE;
+    all.drive_skip_shortcuts = TRUE;
+    all.drive_shared_with_me = TRUE;
+    all.drive_trashed_only   = TRUE;
+    wcscpy_s(all.drive_export_formats, _countof(all.drive_export_formats), L"docx,pdf");
+    RcloneAccess with_options = {L"C:\\c.conf", NULL, NULL, &all};
+    res = run_fake(L"lsjson -- fk:args", &with_options, NULL, &out);
+    EXPECT_TRUE(res == RCLONE_OK &&
+                    strcmp(out.output, "--config|C:\\c.conf|--ask-password=false|--use-json-log|--use-server-modtime|"
+                                       "--contimeout|10s|--low-level-retries|0|--drive-skip-gdocs|--drive-skip-shortcuts|"
+                                       "--drive-shared-with-me|--drive-trashed-only|--drive-export-formats|docx,pdf|"
+                                       "lsjson|--|fk:args|") == 0,
+                "Every setting as its one option");
+    rclone_free_command_output(&out);
+    static RcloneOptions none;
+    memset(&none, 0, sizeof(none));
+    none.low_level_retries   = -1;
+    with_options.options     = &none;
+    res = run_fake(L"cat -- fk:args", &with_options, NULL, &out);
+    EXPECT_TRUE(res == RCLONE_OK &&
+                    strcmp(out.output, "--config|C:\\c.conf|--ask-password=false|--use-json-log|cat|--|fk:args|") == 0,
+                "No setting, no option");
+    rclone_free_command_output(&out);
+    all.no_modtime = TRUE;
+    with_options.options = &all;
+    res = run_fake(L"cat -- fk:args", &with_options, NULL, &out);
+    EXPECT_TRUE(res == RCLONE_OK && strstr(out.output, "--use-server-modtime") == NULL,
+                "NoModTime wins over ServerModTime");
+    rclone_free_command_output(&out);
+    wcscpy_s(all.drive_export_formats, _countof(all.drive_export_formats), L"docx --config=x");
+    res = run_fake(L"cat -- fk:args", &with_options, NULL, &out);
+    EXPECT_TRUE(res == RCLONE_ERR_INVALID_ARG, "Export formats with anything but letters, digits and ',' never reach rclone");
+    rclone_free_command_output(&out);
+    all.drive_export_formats[0] = L'\0';
+
+    /* NoModTime is an option of lsjson, also for --stat */
+    WCHAR runs_log[MAX_PATH], err[512];
+    swprintf_s(runs_log, MAX_PATH, L"%ls\\runs_nomodtime.log", g_test_dir);
+    DeleteFileW(runs_log);
+    SetEnvironmentVariableW(L"FAKE_RCLONE_LOG", runs_log);
+    WIN32_FIND_DATAW* items = NULL;
+    size_t count = 0;
+    WIN32_FIND_DATAW fd;
+    EXPECT_TRUE(rclone_list_folder(g_fake, &with_options, L"fk", L"\\list", NULL, &items, &count, err, _countof(err)) ==
+                        RCLONE_OK &&
+                    rclone_stat(g_fake, &with_options, L"fk", L"\\ok", NULL, &fd, err, _countof(err)) == RCLONE_OK,
+                "A listing and a stat with NoModTime");
+    free(items);
+    SetEnvironmentVariableW(L"FAKE_RCLONE_LOG", NULL);
+    EXPECT_TRUE(file_contains(runs_log, "|lsjson|--no-modtime|--no-mimetype|--|fk:list") &&
+                    file_contains(runs_log, "|lsjson|--stat|--no-modtime|--no-mimetype|--|fk:ok"),
+                "lsjson --no-modtime, after the subcommand");
+    DeleteFileW(runs_log);
 
     /* Every inherited RCLONE_* variable is dropped; the password goes into the environment */
     SetEnvironmentVariableW(L"RCLONE_CONFIG_PASS", L"parent_secret");

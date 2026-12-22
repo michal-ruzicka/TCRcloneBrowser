@@ -753,7 +753,9 @@ static BOOL write_fake_ini(const FakeSetup* s, const WCHAR* settings) {
                       L"[Logging]\r\nLogPath=%ls\r\n"
                       L"[Configs]\r\nPlain=plain.conf\r\nEnc=enc.conf\r\nPwCmd=enc.conf\r\n"
                       L"BadSetting=plain.conf\r\n"
-                      L"[Config: PwCmd]\r\nPasswordCommand=pw.cmd\r\n"
+                      L"[Config: PwCmd]\r\nPasswordCommand=pw.cmd\r\nServerModTime=x*, FK\r\n"
+                      L"ConnectTimeoutSeconds=7\r\nLowLevelRetries=0\r\n"
+                      L"[Config: Enc]\r\nServerModTime=*\r\nNoModTime=fk\r\n"
                       L"[Config: BadSetting]\r\nPasswordCommand=%%TCRB_E2E_UNSET%%\r\n",
                       g_fake_rclone, settings, s->plugin_log);
 }
@@ -1035,6 +1037,18 @@ static void fake_encrypted(FakeSetup* s) {
     EXPECT_TRUE(get_file(p, L"\\PwCmd\\fk\\env", s->local, FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_OK &&
                     file_is(s->local, expected_a),
                 "rclone gets the command, quoted, in RCLONE_PASSWORD_COMMAND and no password");
+    int with_server_time = count_in_file(s->rclone_log, "--use-server-modtime");
+    EXPECT_TRUE(with_server_time >= 1 && count_in_file(s->rclone_log, "--use-server-modtime|--contimeout|7s|--low-level-retries|0|cat|--|fk:env") == 1,
+                "[Config: PwCmd] ServerModTime=x*, FK: runs of remote fk get --use-server-modtime");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\dir", names, _countof(names), NULL) == 5 &&
+                    list_names(p, L"\\Plain\\fk\\dir", names, _countof(names), NULL) == 5 &&
+                    count_in_file(s->rclone_log, "--use-server-modtime") == with_server_time,
+                "Other aliases do not");
+    EXPECT_TRUE(count_in_file(s->rclone_log, "--contimeout|7s|--low-level-retries|0|cat|--|fk:env") == 1,
+                "[Config: PwCmd] ConnectTimeoutSeconds and LowLevelRetries reach rclone");
+    EXPECT_TRUE(count_in_file(s->rclone_log, "|lsjson|--no-modtime|--no-mimetype|--|fk:") >= 1 &&
+                    count_in_file(s->rclone_log, "--use-server-modtime|lsjson|--no-modtime") == 0,
+                "[Config: Enc] NoModTime=fk wins over ServerModTime=*");
 
     /* Disconnect forgets everything */
     SetEnvironmentVariableW(L"FAKE_RCLONE_PASSWORD", FIXTURE_PASSWORD);

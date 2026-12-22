@@ -23,6 +23,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   needs it and kept encrypted in locked memory for `PasswordTimeoutSeconds`,
   or left to rclone with `[Config: <alias>] PasswordCommand` (environment
   variables expanded, so `%RCLONE_PASSWORD_COMMAND%` takes over rclone's own).
+- **`[Config: <alias>] ServerModTime=s3_*`** lists S3 and Swift folders of
+  the remotes named (wildcards, or `yes` for all) without a request per
+  file (`--use-server-modtime`), showing upload times; `NoModTime` reads no
+  time at all.
+- **Fail fast for browsing:** `[Config: <alias>] ConnectTimeoutSeconds` and
+  `LowLevelRetries` (`--contimeout`, `--low-level-retries`), so an
+  unreachable server does not hold the panel for minutes.
+- **Google Drive settings** per alias: `DriveSkipGdocs`,
+  `DriveSkipShortcuts`, `DriveSharedWithMe`, `DriveTrashedOnly`,
+  `DriveExportFormats`. The INI only switches a fixed list of options; it
+  never passes options of its own to rclone.
 - **Listing cache:** a folder entered again within `ListingCacheSeconds`
   (5 minutes) is shown from memory; `Ctrl+R` reads it anew.
 - **Optional diagnostic log** (`[Logging] LogPath`), off by default, without

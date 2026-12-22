@@ -243,6 +243,9 @@ those stay in rclone's own configuration files.
 
 ;[Config: DefaultConfig]
 ;PasswordCommand=%RCLONE_PASSWORD_COMMAND%
+;ServerModTime=s3_*
+;ConnectTimeoutSeconds=10
+;LowLevelRetries=1
 
 ;[Config: Work]
 ;PasswordCommand="C:\Program Files\KeePassXC\keepassxc-cli.exe" show --no-password -k "C:\Keys\cloud.keyx" -a password "C:\Keys\cloud.kdbx" rclone
@@ -259,7 +262,24 @@ those stay in rclone's own configuration files.
   command line with arguments the way rclone splits it: a field with spaces
   in double quotes, a quote inside them as `""`. Environment variables are
   expanded; one that is not set makes the configuration unusable. Without
-  it, the plugin asks.
+  it, the plugin asks. `ServerModTime=<remotes>` shows, for the remotes
+  named, the time each file was stored on the server instead of its own
+  modification time (`rclone --use-server-modtime`): on S3 and Swift,
+  rclone otherwise reads that time with a request per file, so listing a
+  folder of a thousand files takes tens of seconds. `<remotes>` are names
+  separated by commas, with `*` and `?` as wildcards, case ignored
+  (`ServerModTime=s3_*`); `yes` means all remotes of the file. Copied files
+  then get the upload time. Only the plugin's rclone runs are affected.
+  `NoModTime=<remotes>` reads no time at all (`lsjson --no-modtime`): files
+  show without a date and copies get the time of the copy.
+  `ConnectTimeoutSeconds` and `LowLevelRetries` (`--contimeout`,
+  `--low-level-retries`) make an unreachable server fail in seconds rather
+  than minutes. For Google Drive, `DriveSkipGdocs`, `DriveSkipShortcuts`,
+  `DriveSharedWithMe`, `DriveTrashedOnly` (yes/no) and
+  `DriveExportFormats=docx,xlsx,pdf` switch the `--drive-*` option of that
+  name; give one configuration file a second alias to browse it both ways.
+  These settings switch a fixed list of rclone options; free-form options
+  are not accepted.
 - **`RclonePath`**: which `rclone.exe` to use; without it, the one next to
   the plugin, then the first in `PATH`. The current folder of Total
   Commander is never searched.

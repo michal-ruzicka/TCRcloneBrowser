@@ -709,8 +709,16 @@ static BOOL parse_no(const WCHAR* text) {
 typedef struct {
     WCHAR alias[MAX_PATH];
     WCHAR password_command[CONFIG_MAX_PATH];
+    WCHAR server_modtime[CONFIG_MAX_PATH];
+    WCHAR no_modtime[CONFIG_MAX_PATH];
+    DWORD connect_timeout_s;
+    int low_level_retries;
+    BOOL drive_skip_gdocs, drive_skip_shortcuts, drive_shared_with_me, drive_trashed_only;
+    WCHAR drive_export_formats[64];
     WCHAR error[CONFIG_ERROR_CHARS]; /* The first unusable setting */
-    BOOL command_seen;                /* The first occurrence of the key wins */
+    BOOL command_seen;                /* The first occurrence of each key wins */
+    BOOL modtime_seen, no_modtime_seen, timeout_seen, retries_seen;
+    BOOL gdocs_seen, shortcuts_seen, shared_seen, trashed_seen, formats_seen;
 } SectionSettings;
 
 /* Sets the section's error, unless an earlier setting already did */
@@ -858,10 +866,105 @@ static BOOL resolve_password_command(SectionSettings* s, const WCHAR* value, WCH
     return TRUE;
 }
 
+/*
+ * ServerModTime or NoModTime (`key`) into `out` (CONFIG_MAX_PATH): yes is "*", no or empty is none,
+ * anything else the patterns separated by ',' with the spaces around them dropped and empty ones
+ * left out
+ */
+static void resolve_remote_patterns(SectionSettings* s, const WCHAR* key, const WCHAR* value, const WCHAR* ini_path,
+                                    WCHAR* out) {
+    out[0] = L'\0';
+    if (parse_yes(value)) {
+        wcscpy_s(out, CONFIG_MAX_PATH, L"*");
+        return;
+    }
+    if (parse_no(value)) return;
+    size_t used = 0;
+    for (const WCHAR* p = value; *p;) {
+        while (*p == L' ' || *p == L'\t' || *p == L',') ++p;
+        const WCHAR* start = p;
+        while (*p && *p != L',') ++p;
+        const WCHAR* end = p;
+        while (end > start && (end[-1] == L' ' || end[-1] == L'\t')) --end;
+        size_t len = (size_t)(end - start);
+        if (len == 0) continue;
+        if (used + len + 2 > CONFIG_MAX_PATH) {
+            out[0] = L'\0';
+            section_error(s, key, value, ini_path, L"is too long.");
+            return;
+        }
+        if (used > 0) out[used++] = L',';
+        wmemcpy(out + used, start, len);
+        used += len;
+        out[used] = L'\0';
+    }
+}
+
+/* DriveExportFormats into the section: spaces dropped, then letters, digits and ',' only */
+static void resolve_export_formats(SectionSettings* s, const WCHAR* value, const WCHAR* ini_path) {
+    WCHAR* out  = s->drive_export_formats;
+    size_t used = 0;
+    out[0]      = L'\0';
+    for (const WCHAR* p = value; *p; ++p) {
+        if (*p == L' ' || *p == L'\t') continue;
+        BOOL ok = (*p >= L'a' && *p <= L'z') || (*p >= L'A' && *p <= L'Z') || (*p >= L'0' && *p <= L'9') || *p == L',';
+        if (!ok || used + 1 >= _countof(s->drive_export_formats)) {
+            out[0] = L'\0';
+            section_error(s, L"DriveExportFormats", value, ini_path,
+                          ok ? L"is too long." : L"may hold only format names (letters and digits) separated by ','.");
+            return;
+        }
+        out[used++] = *p;
+        out[used]   = L'\0';
+    }
+}
+
 /* Reads one key=value line of a [Config: <alias>] section; unknown keys are ignored */
 static void read_section_setting(SectionSettings* s, const WCHAR* key, const WCHAR* value, WCHAR unquoted,
                                  const WCHAR* ini_path) {
-    if (_wcsicmp(key, L"PasswordCommand") != 0 || s->command_seen) return;
+    DWORD number = 0;
+    if (_wcsicmp(key, L"ServerModTime") == 0) {
+        if (!s->modtime_seen) resolve_remote_patterns(s, key, value, ini_path, s->server_modtime);
+        s->modtime_seen = TRUE;
+    } else if (_wcsicmp(key, L"NoModTime") == 0) {
+        if (!s->no_modtime_seen) resolve_remote_patterns(s, key, value, ini_path, s->no_modtime);
+        s->no_modtime_seen = TRUE;
+    } else if (_wcsicmp(key, L"ConnectTimeoutSeconds") == 0) {
+        if (!s->timeout_seen && value[0] != L'\0') {
+            if (parse_decimal(value, &number) && number >= 1 && number <= 86400) {
+                s->connect_timeout_s = number;
+            } else {
+                section_error(s, key, value, ini_path, L"is not a number of seconds from 1 to 86400.");
+            }
+        }
+        s->timeout_seen = TRUE;
+    } else if (_wcsicmp(key, L"LowLevelRetries") == 0) {
+        if (!s->retries_seen && value[0] != L'\0') {
+            if (parse_decimal(value, &number) && number <= 100) {
+                s->low_level_retries = (int)number;
+            } else {
+                section_error(s, key, value, ini_path, L"is not a number from 0 to 100.");
+            }
+        }
+        s->retries_seen = TRUE;
+    } else if (_wcsicmp(key, L"DriveSkipGdocs") == 0) {
+        if (!s->gdocs_seen) s->drive_skip_gdocs = parse_yes(value);
+        s->gdocs_seen = TRUE;
+    } else if (_wcsicmp(key, L"DriveSkipShortcuts") == 0) {
+        if (!s->shortcuts_seen) s->drive_skip_shortcuts = parse_yes(value);
+        s->shortcuts_seen = TRUE;
+    } else if (_wcsicmp(key, L"DriveSharedWithMe") == 0) {
+        if (!s->shared_seen) s->drive_shared_with_me = parse_yes(value);
+        s->shared_seen = TRUE;
+    } else if (_wcsicmp(key, L"DriveTrashedOnly") == 0) {
+        if (!s->trashed_seen) s->drive_trashed_only = parse_yes(value);
+        s->trashed_seen = TRUE;
+    } else if (_wcsicmp(key, L"DriveExportFormats") == 0) {
+        if (!s->formats_seen) resolve_export_formats(s, value, ini_path);
+        s->formats_seen = TRUE;
+    }
+    if (_wcsicmp(key, L"PasswordCommand") != 0) return;
+    if (s->command_seen) return;
     s->command_seen = TRUE;
     if (value[0] != L'\0') resolve_password_command(s, value, unquoted, ini_path, s->password_command);
 }
@@ -880,6 +983,7 @@ static SectionSettings* section_settings_for(SectionSettings** list, size_t* cou
     }
     SectionSettings* s = &(*list)[(*count)++];
     memset(s, 0, sizeof(*s));
+    s->low_level_retries = -1; /* rclone's default */
     wcsncpy_s(s->alias, MAX_PATH, alias, _TRUNCATE);
     return s;
 }
@@ -890,6 +994,15 @@ static void apply_section_settings(PluginConfig* config, const SectionSettings* 
         RcloneConfigEntry* e = &config->configs[i];
         if (_wcsicmp(e->alias, s->alias) != 0) continue;
         wcscpy_s(e->password_command, CONFIG_MAX_PATH, s->password_command);
+        wcscpy_s(e->server_modtime, CONFIG_MAX_PATH, s->server_modtime);
+        wcscpy_s(e->no_modtime, CONFIG_MAX_PATH, s->no_modtime);
+        e->connect_timeout_s    = s->connect_timeout_s;
+        e->low_level_retries    = s->low_level_retries;
+        e->drive_skip_gdocs     = s->drive_skip_gdocs;
+        e->drive_skip_shortcuts = s->drive_skip_shortcuts;
+        e->drive_shared_with_me = s->drive_shared_with_me;
+        e->drive_trashed_only   = s->drive_trashed_only;
+        wcscpy_s(e->drive_export_formats, _countof(e->drive_export_formats), s->drive_export_formats);
         if (e->settings_error[0] == L'\0') wcscpy_s(e->settings_error, CONFIG_ERROR_CHARS, s->error);
         return;
     }
@@ -910,6 +1023,7 @@ static BOOL add_config_entry(PluginConfig* config, size_t* capacity, const WCHAR
     }
     RcloneConfigEntry* e = &config->configs[config->config_count++];
     memset(e, 0, sizeof(*e));
+    e->low_level_retries = -1; /* rclone's default */
     wcscpy_s(e->alias, MAX_PATH, alias);
     if (path) {
         resolve_setting_file(alias, L"[Configs]", path, config->ini_path, e->path, CONFIG_MAX_PATH, e->settings_error);
@@ -1041,4 +1155,43 @@ void config_free(PluginConfig* config) {
     if (!config) return;
     free(config->configs);
     memset(config, 0, sizeof(PluginConfig));
+}
+
+/* One UTF-16 unit of each compared ignoring case, as the file system compares names */
+static BOOL same_char_ignoring_case(WCHAR a, WCHAR b) {
+    return a == b || CompareStringOrdinal(&a, 1, &b, 1, TRUE) == CSTR_EQUAL;
+}
+
+BOOL config_wildcard_match(const WCHAR* pattern, size_t pattern_len, const WCHAR* name) {
+    size_t p = 0, n = 0;
+    size_t star = (size_t)-1, star_name = 0; /* The last '*' seen and where in `name` it stands for nothing */
+    while (name[n] != L'\0') {
+        if (p < pattern_len && pattern[p] == L'*') {
+            star      = p++;
+            star_name = n;
+        } else if (p < pattern_len && (pattern[p] == L'?' || same_char_ignoring_case(pattern[p], name[n]))) {
+            ++p;
+            ++n;
+        } else if (star != (size_t)-1) {
+            /* The last '*' takes one more character; earlier ones never need to (no backtracking past it) */
+            p = star + 1;
+            n = ++star_name;
+        } else {
+            return FALSE;
+        }
+    }
+    while (p < pattern_len && pattern[p] == L'*') ++p;
+    return p == pattern_len;
+}
+
+BOOL config_remote_matches(const WCHAR* patterns, const WCHAR* remote) {
+    if (!patterns || !remote || remote[0] == L'\0') return FALSE;
+    for (const WCHAR* p = patterns; *p;) {
+        const WCHAR* comma = wcschr(p, L',');
+        size_t len         = comma ? (size_t)(comma - p) : wcslen(p);
+        if (config_wildcard_match(p, len, remote)) return TRUE;
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return FALSE;
 }

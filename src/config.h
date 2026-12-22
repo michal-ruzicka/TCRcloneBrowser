@@ -27,6 +27,16 @@ typedef struct {
     WCHAR alias[MAX_PATH];                    /* Folder name at the plugin root "\" */
     WCHAR path[CONFIG_MAX_PATH];              /* The rclone.conf, full path; empty: rclone's default file */
     WCHAR password_command[CONFIG_MAX_PATH];  /* PasswordCommand as rclone splits it; empty when not set */
+    WCHAR server_modtime[CONFIG_MAX_PATH];    /* ServerModTime: remote name patterns separated by ',' ("*":
+                                                 all); empty: none. See config_remote_matches() */
+    WCHAR no_modtime[CONFIG_MAX_PATH];        /* NoModTime: patterns as server_modtime */
+    DWORD connect_timeout_s;                  /* ConnectTimeoutSeconds; 0: rclone's default */
+    int low_level_retries;                    /* LowLevelRetries; -1: rclone's default */
+    BOOL drive_skip_gdocs;                    /* DriveSkipGdocs */
+    BOOL drive_skip_shortcuts;                /* DriveSkipShortcuts */
+    BOOL drive_shared_with_me;                /* DriveSharedWithMe */
+    BOOL drive_trashed_only;                  /* DriveTrashedOnly */
+    WCHAR drive_export_formats[64];           /* DriveExportFormats: letters, digits and ','; empty: default */
     WCHAR settings_error[CONFIG_ERROR_CHARS]; /* Why the configuration cannot be used (an unusable path or
                                                  setting); its folder then shows this. Empty when fine */
 } RcloneConfigEntry;
@@ -161,6 +171,19 @@ BOOL config_is_plain_local_path(const WCHAR* path);
  *     double quotes, a quote inside them doubled, and the program a full path that exists or a
  *     bare name. Quotes the INI file put around the whole value are removed like any value's,
  *     unless the value holds that quote inside.
+ *   - ServerModTime: the remotes whose runs get --use-server-modtime (rclone shows the time an
+ *     object was stored on the server instead of the modification time kept in its metadata,
+ *     which S3 and Swift can only read with a request per file). yes/true/on/1: all remotes
+ *     ("*"); no/false/off/0 or empty: none; anything else: remote name patterns separated by
+ *     ',' (spaces around them ignored), '*' any run of characters, '?' one character, case
+ *     ignored. Too long a value is an error.
+ *   - NoModTime: the remotes whose listings get lsjson --no-modtime (no time at all), patterns as
+ *     ServerModTime; wins over it.
+ *   - ConnectTimeoutSeconds: 1-86400, rclone --contimeout; LowLevelRetries: 0-100, rclone
+ *     --low-level-retries. Another value is an error.
+ *   - DriveSkipGdocs, DriveSkipShortcuts, DriveSharedWithMe, DriveTrashedOnly: yes/true/on/1 add
+ *     the --drive-* option of that name. DriveExportFormats: --drive-export-formats, spaces
+ *     dropped; anything but letters, digits and ',' (or more than 63 characters) is an error.
  *   An unusable value sets the entry's settings_error. rclone itself has no other way than a
  *   command to read the password, so the plugin offers none either (no password file).
  * Returns TRUE when the INI file was read. Caller must release allocated resources via config_free().
@@ -178,6 +201,18 @@ BOOL config_load(PluginConfig* out_config);
  * Finds a configuration by its alias (case-insensitive). Returns NULL if not found.
  */
 const RcloneConfigEntry* config_find(const PluginConfig* config, const WCHAR* alias);
+
+/*
+ * TRUE when `remote` (a remote name; NULL or empty: none, as for listremotes) matches one of
+ * `patterns` (ServerModTime, NoModTime: separated by ',', see config_wildcard_match)
+ */
+BOOL config_remote_matches(const WCHAR* patterns, const WCHAR* remote);
+
+/*
+ * TRUE when `name` matches `pattern` (L'*' any run of characters, L'?' one character, compared
+ * ignoring case), in time proportional to their lengths' product at worst, without recursion
+ */
+BOOL config_wildcard_match(const WCHAR* pattern, size_t pattern_len, const WCHAR* name);
 
 /**
  * Frees the configuration entries and zeroes the structure.

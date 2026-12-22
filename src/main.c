@@ -1070,8 +1070,23 @@ static BOOL password_proven(RcloneResult res) {
            res == RCLONE_ERR_JSON_PARSE || res == RCLONE_ERR_TOO_MANY;
 }
 
+/* The [Config: <alias>] settings for a run on `remote` (NULL: the configuration itself) */
+static void options_for_remote(const RcloneConfigEntry* entry, const WCHAR* remote, RcloneOptions* out) {
+    memset(out, 0, sizeof(*out));
+    out->server_modtime       = config_remote_matches(entry->server_modtime, remote);
+    out->no_modtime           = config_remote_matches(entry->no_modtime, remote);
+    out->connect_timeout_s    = entry->connect_timeout_s;
+    out->low_level_retries    = entry->low_level_retries;
+    out->drive_skip_gdocs     = entry->drive_skip_gdocs;
+    out->drive_skip_shortcuts = entry->drive_skip_shortcuts;
+    out->drive_shared_with_me = entry->drive_shared_with_me;
+    out->drive_trashed_only   = entry->drive_trashed_only;
+    wcscpy_s(out->drive_export_formats, _countof(out->drive_export_formats), entry->drive_export_formats);
+}
+
 /*
- * Runs `op` with the configuration's password:
+ * Runs `op` on `remote` (NULL: the configuration itself) with the configuration's password and, when
+ * ServerModTime names the remote, --use-server-modtime:
  * - PasswordCommand: given to rclone, which runs it (RCLONE_PASSWORD_COMMAND); never prompted for;
  * - otherwise the password cached for the configuration, if any; without one rclone first runs with
  *   none, as most configurations are not encrypted, and only when it answers that it needs one is
@@ -1080,13 +1095,15 @@ static BOOL password_proven(RcloneResult res) {
  * rclone refuses is forgotten. Returns
  * RCLONE_ERR_CANCELLED when the user cancels the prompt or enters nothing.
  */
-static RcloneResult run_with_password(const PluginConfig* cfg, const RcloneConfigEntry* entry,
+static RcloneResult run_with_password(const PluginConfig* cfg, const RcloneConfigEntry* entry, const WCHAR* remote,
                                       const RcloneExecOptions* exec, ConfigOperation op, void* ctx, WCHAR* err_msg,
                                       size_t err_cap) {
     WCHAR password[SESSION_MAX_PASSWORD]; /* Local copy, wiped before returning */
     WCHAR wrong_hint[PASSWORD_HINT_CHARS] = {0};
     ULONGLONG generation = 0;
-    RcloneAccess access  = {entry->path, NULL, NULL};
+    RcloneOptions options;
+    options_for_remote(entry, remote, &options);
+    RcloneAccess access  = {entry->path, NULL, NULL, &options};
     ConfigCall call      = {cfg, entry, &access, exec, err_msg, err_cap};
     RcloneResult res;
     err_msg[0] = L'\0';
@@ -1237,6 +1254,17 @@ static void log_configuration(const PluginConfig* cfg) {
         log_write(L"    %ls = %ls", e->alias, e->path[0] != L'\0' ? e->path : L"(rclone's default configuration file)");
         if (e->settings_error[0] != L'\0') log_write(L"      unusable: %ls", e->settings_error);
         if (e->password_command[0] != L'\0') log_write(L"      PasswordCommand: %ls", e->password_command);
+        if (e->server_modtime[0] != L'\0') log_write(L"      ServerModTime: %ls", e->server_modtime);
+        if (e->no_modtime[0] != L'\0') log_write(L"      NoModTime: %ls", e->no_modtime);
+        if (e->connect_timeout_s > 0) log_write(L"      ConnectTimeoutSeconds: %lu", (unsigned long)e->connect_timeout_s);
+        if (e->low_level_retries >= 0) log_write(L"      LowLevelRetries: %d", e->low_level_retries);
+        if (e->drive_skip_gdocs || e->drive_skip_shortcuts || e->drive_shared_with_me || e->drive_trashed_only ||
+            e->drive_export_formats[0] != L'\0') {
+            log_write(L"      Drive:%ls%ls%ls%ls%ls%ls", e->drive_skip_gdocs ? L" SkipGdocs" : L"",
+                      e->drive_skip_shortcuts ? L" SkipShortcuts" : L"", e->drive_shared_with_me ? L" SharedWithMe" : L"",
+                      e->drive_trashed_only ? L" TrashedOnly" : L"",
+                      e->drive_export_formats[0] != L'\0' ? L" ExportFormats=" : L"", e->drive_export_formats);
+        }
     }
 }
 
@@ -1422,7 +1450,8 @@ HANDLE __stdcall FsFindFirstW(WCHAR* Path, WIN32_FIND_DATAW* FindData) {
     exec.cancel_ctx  = &cancel_ctx;
     ListContext ctx  = {&where, NULL, 0};
     WCHAR err_msg[512];
-    RcloneResult res = run_with_password(&cfg, entry, &exec, list_operation, &ctx, err_msg, _countof(err_msg));
+    RcloneResult res = run_with_password(&cfg, entry, where.level == WFX_PATH_REMOTE ? where.remote : NULL, &exec,
+                                         list_operation, &ctx, err_msg, _countof(err_msg));
     if (res != RCLONE_OK) {
         log_write(L"List %ls failed: %ls", Path, err_msg);
         if (res != RCLONE_ERR_CANCELLED && res != RCLONE_ERR_PATH_NOT_FOUND) conn_log(FALSE, entry->alias, L"%ls", err_msg);
@@ -1690,7 +1719,8 @@ int __stdcall FsGetFileW(WCHAR* RemoteName, WCHAR* LocalName, int CopyFlags, Rem
     exec.cancel_ctx  = &cancel_ctx;
     GetFileContext ctx = {&where, RemoteName, LocalName, (CopyFlags & FS_COPYFLAGS_OVERWRITE) != 0, &prog_ctx};
     WCHAR err_msg[512];
-    RcloneResult res = run_with_password(&cfg, entry, &exec, get_file_operation, &ctx, err_msg, _countof(err_msg));
+    RcloneResult res =
+        run_with_password(&cfg, entry, where.remote, &exec, get_file_operation, &ctx, err_msg, _countof(err_msg));
 
     int ret = FS_FILE_READERROR;
     switch (res) {

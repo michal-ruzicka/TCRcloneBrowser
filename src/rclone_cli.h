@@ -46,11 +46,34 @@ typedef enum {
  * Commander was started with is left out: rclone reads each RCLONE_<FLAG> as its --<flag> option
  * and RCLONE_CONFIG_<REMOTE>_<KEY> as a remote, and the plugin uses only the configuration file.
  */
+typedef struct RcloneOptions RcloneOptions;
 typedef struct {
     const WCHAR* config_path;
     const WCHAR* password;
     const WCHAR* password_command;
+    const RcloneOptions* options; /* The plugin's settings for this run; NULL: none */
 } RcloneAccess;
+
+/* Upper bound of RcloneOptions.drive_export_formats, terminator included */
+#define RCLONE_EXPORT_FORMATS_CHARS 64
+
+/*
+ * The plugin's own settings for one rclone run ([Config: <alias>] of TCRcloneBrowser.ini). Each
+ * field maps to one fixed rclone option, written by rclone_cli.c alone: the INI never passes
+ * options of its own. A zeroed structure with low_level_retries -1 changes nothing.
+ */
+struct RcloneOptions {
+    BOOL server_modtime;     /* --use-server-modtime: the time an object was stored, read with the listing */
+    BOOL no_modtime;         /* lsjson --no-modtime: no time at all (wins over server_modtime) */
+    DWORD connect_timeout_s; /* --contimeout <n>s; 0: rclone's default */
+    int low_level_retries;   /* --low-level-retries <n>; negative: rclone's default */
+    BOOL drive_skip_gdocs;     /* --drive-skip-gdocs */
+    BOOL drive_skip_shortcuts; /* --drive-skip-shortcuts */
+    BOOL drive_shared_with_me; /* --drive-shared-with-me */
+    BOOL drive_trashed_only;   /* --drive-trashed-only */
+    WCHAR drive_export_formats[RCLONE_EXPORT_FORMATS_CHARS]; /* --drive-export-formats: letters, digits and ',' only;
+                                                                empty: rclone's default */
+};
 
 /* Polled about every 100 ms while rclone runs; TRUE stops it (RCLONE_ERR_CANCELLED) */
 typedef BOOL (*RcloneCancelProc)(void* user_data);

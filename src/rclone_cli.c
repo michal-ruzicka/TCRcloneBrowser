@@ -762,6 +762,54 @@ static void build_error_message(const ByteBuf* out, const ByteBuf* err, WCHAR* d
  * The command line "<exe>" --config "<file>" --ask-password=false --use-json-log <args> on the
  * heap, or NULL (`*result` says why)
  */
+/* "--no-modtime " when the run asks for it: an option of lsjson, not a global one */
+static const WCHAR* no_modtime_arg(const RcloneAccess* access) {
+    return (access && access->options && access->options->no_modtime) ? L"--no-modtime " : L"";
+}
+
+/* TRUE when `formats` is a list rclone takes for --drive-export-formats: letters, digits and ',' only */
+static BOOL export_formats_valid(const WCHAR* formats) {
+    for (const WCHAR* p = formats; *p; ++p) {
+        if (!((*p >= L'a' && *p <= L'z') || (*p >= L'A' && *p <= L'Z') || (*p >= L'0' && *p <= L'9') || *p == L',')) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+/*
+ * The global options RcloneOptions asks for, each followed by a space, into `out`: only fixed option
+ * names and numbers, and export formats checked again here. FALSE when `out` is too small or the
+ * formats hold anything else (never passed on).
+ */
+static BOOL format_options(const RcloneOptions* o, WCHAR* out, size_t cap) {
+    out[0] = L'\0';
+    if (!o) return TRUE;
+    size_t len = 0;
+#define APPEND_OPTION(...)                                                                                             \
+    do {                                                                                                               \
+        int n_ = _snwprintf_s(out + len, cap - len, _TRUNCATE, __VA_ARGS__);                                          \
+        if (n_ < 0) return FALSE;                                                                                      \
+        len += (size_t)n_;                                                                                             \
+    } while (0)
+    if (o->server_modtime && !o->no_modtime) APPEND_OPTION(L"--use-server-modtime ");
+    if (o->connect_timeout_s > 0) APPEND_OPTION(L"--contimeout %lus ", (unsigned long)o->connect_timeout_s);
+    if (o->low_level_retries >= 0) APPEND_OPTION(L"--low-level-retries %d ", o->low_level_retries);
+    if (o->drive_skip_gdocs) APPEND_OPTION(L"--drive-skip-gdocs ");
+    if (o->drive_skip_shortcuts) APPEND_OPTION(L"--drive-skip-shortcuts ");
+    if (o->drive_shared_with_me) APPEND_OPTION(L"--drive-shared-with-me ");
+    if (o->drive_trashed_only) APPEND_OPTION(L"--drive-trashed-only ");
+    if (o->drive_export_formats[0] != L'\0') {
+        if (wcsnlen(o->drive_export_formats, RCLONE_EXPORT_FORMATS_CHARS) >= RCLONE_EXPORT_FORMATS_CHARS ||
+            !export_formats_valid(o->drive_export_formats)) {
+            return FALSE;
+        }
+        APPEND_OPTION(L"--drive-export-formats %ls ", o->drive_export_formats);
+    }
+#undef APPEND_OPTION
+    return TRUE;
+}
+
 static WCHAR* build_command_line(const WCHAR* exe, const RcloneAccess* access, const WCHAR* args, RcloneResult* result) {
     *result = RCLONE_ERR_OUT_OF_MEMORY;
     WCHAR* config = NULL;
@@ -770,7 +818,14 @@ static WCHAR* build_command_line(const WCHAR* exe, const RcloneAccess* access, c
         if (!config) return NULL;
     }
     static const WCHAR kGlobal[] = L"--ask-password=false --use-json-log ";
-    size_t chars = wcslen(exe) + (config ? wcslen(config) + 10 : 0) + wcslen(kGlobal) + wcslen(args) + 4;
+    WCHAR options[RCLONE_EXPORT_FORMATS_CHARS + 512]; /* Every option at once takes some 350 */
+    if (!format_options(access ? access->options : NULL, options, _countof(options))) {
+        free(config);
+        *result = RCLONE_ERR_INVALID_ARG;
+        return NULL;
+    }
+    size_t chars = wcslen(exe) + (config ? wcslen(config) + 10 : 0) + wcslen(kGlobal) + wcslen(options) +
+                   wcslen(args) + 4;
     if (chars > MAX_CMDLINE_CHARS) {
         free(config);
         *result = RCLONE_ERR_INVALID_ARG;
@@ -778,8 +833,8 @@ static WCHAR* build_command_line(const WCHAR* exe, const RcloneAccess* access, c
     }
     WCHAR* cmd = (WCHAR*)malloc(chars * sizeof(WCHAR));
     if (cmd) {
-        swprintf_s(cmd, chars, L"\"%ls\" %ls%ls%ls%ls", exe, config ? L"--config " : L"", config ? config : L"",
-                   config ? L" " : L"", kGlobal);
+        swprintf_s(cmd, chars, L"\"%ls\" %ls%ls%ls%ls%ls", exe, config ? L"--config " : L"", config ? config : L"",
+                   config ? L" " : L"", kGlobal, options);
         wcscat_s(cmd, chars, args);
     }
     free(config);
@@ -1076,7 +1131,7 @@ RcloneResult rclone_list_folder(
     WCHAR* target = remote_argument(remote, subpath, &res);
     if (!target) return res;
     WCHAR args[MAX_REMOTE_PATH * 2 + 64];
-    _snwprintf_s(args, _countof(args), _TRUNCATE, L"lsjson --no-mimetype -- %ls", target);
+    _snwprintf_s(args, _countof(args), _TRUNCATE, L"lsjson %ls--no-mimetype -- %ls", no_modtime_arg(access), target);
     free(target);
 
     ListFolderState st;
@@ -1124,7 +1179,8 @@ RcloneResult rclone_stat(
     WCHAR* target = remote_argument(remote, subpath, &res);
     if (!target) return res;
     WCHAR args[MAX_REMOTE_PATH * 2 + 64];
-    _snwprintf_s(args, _countof(args), _TRUNCATE, L"lsjson --stat --no-mimetype -- %ls", target);
+    _snwprintf_s(args, _countof(args), _TRUNCATE, L"lsjson --stat %ls--no-mimetype -- %ls", no_modtime_arg(access),
+                 target);
     free(target);
 
     RcloneCommandOutput cmd_out;

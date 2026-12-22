@@ -1138,6 +1138,38 @@ static const RcloneConfigEntry* load_entry(const WCHAR* plugin_dir, const char* 
     return config_find(cfg, alias);
 }
 
+/* config_wildcard_match: '*' and '?', case ignored, no exponential blow-up */
+static void test_wildcard_match(void) {
+    static const struct { const WCHAR* pattern; const WCHAR* name; BOOL match; } cases[] = {
+        {L"*", L"", TRUE},          {L"*", L"anything", TRUE},  {L"", L"", TRUE},          {L"", L"a", FALSE},
+        {L"a", L"A", TRUE},         {L"a?c", L"abc", TRUE},     {L"a?c", L"ac", FALSE},    {L"a*c", L"ac", TRUE},
+        {L"a*c", L"abbbc", TRUE},   {L"a*c", L"abbcb", FALSE},  {L"*c", L"abc", TRUE},     {L"a*", L"b", FALSE},
+        {L"a*b*c", L"axbyc", TRUE}, {L"a*b*c", L"axcyb", FALSE}, {L"**a", L"ba", TRUE},    {L"\u010d*", L"\u010ce", TRUE},
+        {L"s3_*", L"s3_", TRUE},    {L"?", L"", FALSE},
+    };
+    for (size_t i = 0; i < _countof(cases); ++i) {
+        char what[128];
+        snprintf(what, sizeof(what), "'%ls' %s '%ls'", cases[i].pattern, cases[i].match ? "matches" : "does not match",
+                 cases[i].name);
+        EXPECT_TRUE(config_wildcard_match(cases[i].pattern, wcslen(cases[i].pattern), cases[i].name) == cases[i].match,
+                    what);
+    }
+    EXPECT_TRUE(config_wildcard_match(L"abX", 2, L"ab"), "Only pattern_len characters of the pattern count");
+    /* Patterns that make naive backtracking exponential finish at once */
+    static WCHAR name[MAX_PATH], pattern[MAX_PATH];
+    for (int i = 0; i < MAX_PATH - 1; ++i) name[i] = L'a';
+    name[MAX_PATH - 1] = L'\0';
+    for (int i = 0; i < 60; i += 2) {
+        pattern[i]     = L'*';
+        pattern[i + 1] = L'a';
+    }
+    pattern[60] = L'b';
+    pattern[61] = L'\0';
+    ULONGLONG started = GetTickCount64();
+    EXPECT_TRUE(!config_wildcard_match(pattern, wcslen(pattern), name) && GetTickCount64() - started < 1000,
+                "'*a*a...b' against 'aaa...' fails quickly");
+}
+
 /* [Config: <alias>] sections: PasswordCommand resolved and checked, environment variables expanded */
 static void test_config_sections(void) {
     /* static: the frame stays below /analyze's 16 KB (C6262); every test runs once */
@@ -1275,6 +1307,84 @@ static void test_config_sections(void) {
     config_free(&cfg);
     SetEnvironmentVariableW(L"TCRB_TEST_TOOLS", NULL);
 
+    /* ServerModTime: yes is every remote, no none, else patterns; the first occurrence wins */
+    e = load_entry(plugin_dir,
+                   "[Configs]\r\nMine=rclone.conf\r\nOther=rclone.conf\r\n[Config: Mine]\r\nservermodtime = On\r\n"
+                   "ServerModTime=no\r\n",
+                   L"Mine", &cfg);
+    EXPECT_TRUE(e && wcscmp(e->server_modtime, L"*") == 0 && e->settings_error[0] == L'\0' &&
+                    config_remote_matches(e->server_modtime, L"any") && !config_remote_matches(e->server_modtime, NULL) &&
+                    !config_remote_matches(e->server_modtime, L""),
+                "ServerModTime=On: every remote, never the configuration itself");
+    e = config_find(&cfg, L"Other");
+    EXPECT_TRUE(e && e->server_modtime[0] == L'\0' && !config_remote_matches(e->server_modtime, L"any"), "None for an alias without it");
+    config_free(&cfg);
+    e = load_entry(plugin_dir, "[Configs]\r\nMine=rclone.conf\r\n[Config: Mine]\r\nServerModTime=off\r\n", L"Mine",
+                   &cfg);
+    EXPECT_TRUE(e && e->server_modtime[0] == L'\0' && e->settings_error[0] == L'\0', "ServerModTime=off: none");
+    config_free(&cfg);
+    e = load_entry(plugin_dir,
+                   "[Configs]\r\nMine=rclone.conf\r\n[Config: Mine]\r\nServerModTime= s3_* ,, My Drive ,swift?\t\r\n",
+                   L"Mine", &cfg);
+    EXPECT_TRUE(e && e->settings_error[0] == L'\0', "ServerModTime with patterns");
+    EXPECT_WSTR_EQ(e->server_modtime, L"s3_*,My Drive,swift?", "Spaces around patterns and empty ones dropped");
+    EXPECT_TRUE(config_remote_matches(e->server_modtime, L"s3_cesnet-cl4_arch-math") && config_remote_matches(e->server_modtime, L"S3_X") &&
+                    config_remote_matches(e->server_modtime, L"s3_") && config_remote_matches(e->server_modtime, L"my drive") &&
+                    config_remote_matches(e->server_modtime, L"swift1"),
+                "Matching remotes, case ignored");
+    EXPECT_TRUE(!config_remote_matches(e->server_modtime, L"xs3_a") && !config_remote_matches(e->server_modtime, L"s3") &&
+                    !config_remote_matches(e->server_modtime, L"My Drive 2") && !config_remote_matches(e->server_modtime, L"swift") &&
+                    !config_remote_matches(e->server_modtime, L"smb_nas"),
+                "Others do not match");
+    config_free(&cfg);
+    static char long_ini[CONFIG_MAX_PATH * 2 + 128];
+    static const char long_head[] = "[Configs]\r\nMine=rclone.conf\r\n[Config: Mine]\r\nServerModTime=";
+    memcpy(long_ini, long_head, sizeof(long_head) - 1);
+    memset(long_ini + sizeof(long_head) - 1, 'a', CONFIG_MAX_PATH + 10);
+    memcpy(long_ini + sizeof(long_head) - 1 + CONFIG_MAX_PATH + 10, "\r\n", 3);
+    e = load_entry(plugin_dir, long_ini, L"Mine", &cfg);
+    EXPECT_TRUE(e && e->server_modtime[0] == L'\0' && wcsstr(e->settings_error, L"ServerModTime=") != NULL,
+                "Too long a ServerModTime is an error, never a cut pattern");
+    config_free(&cfg);
+
+    /* NoModTime, timeouts and the Google Drive settings */
+    e = load_entry(plugin_dir,
+                   "[Configs]\r\nMine=rclone.conf\r\nOther=rclone.conf\r\n[Config: Mine]\r\nNoModTime=gd_*\r\n"
+                   "ConnectTimeoutSeconds=10\r\nConnectTimeoutSeconds=99\r\nLowLevelRetries=0\r\nDriveSkipGdocs=yes\r\n"
+                   "DriveSkipShortcuts=1\r\nDriveSharedWithMe=on\r\nDriveTrashedOnly=no\r\n"
+                   "DriveExportFormats= docx, xlsx ,pdf\r\n",
+                   L"Mine", &cfg);
+    EXPECT_TRUE(e && e->settings_error[0] == L'\0' && config_remote_matches(e->no_modtime, L"gd_work") &&
+                    !config_remote_matches(e->no_modtime, L"s3_a") && e->connect_timeout_s == 10 &&
+                    e->low_level_retries == 0 && e->drive_skip_gdocs && e->drive_skip_shortcuts &&
+                    e->drive_shared_with_me && !e->drive_trashed_only,
+                "NoModTime, ConnectTimeoutSeconds (first), LowLevelRetries=0, Drive switches");
+    EXPECT_WSTR_EQ(e->drive_export_formats, L"docx,xlsx,pdf", "DriveExportFormats without spaces");
+    e = config_find(&cfg, L"Other");
+    EXPECT_TRUE(e && e->no_modtime[0] == L'\0' && e->connect_timeout_s == 0 && e->low_level_retries == -1 &&
+                    !e->drive_skip_gdocs && e->drive_export_formats[0] == L'\0',
+                "An alias without them keeps rclone's defaults");
+    config_free(&cfg);
+    static const struct { const char* line; const WCHAR* in_error; const char* what; } bad_options[] = {
+        {"ConnectTimeoutSeconds=0", L"from 1 to 86400", "A connect timeout of 0"},
+        {"ConnectTimeoutSeconds=10s", L"from 1 to 86400", "A connect timeout with a unit"},
+        {"ConnectTimeoutSeconds=86401", L"from 1 to 86400", "Too long a connect timeout"},
+        {"LowLevelRetries=-1", L"from 0 to 100", "Negative retries"},
+        {"LowLevelRetries=101", L"from 0 to 100", "Too many retries"},
+        {"DriveExportFormats=docx --config x", L"letters and digits", "Export formats with an option"},
+        {"DriveExportFormats=d\"ocx", L"letters and digits", "Export formats with a quote"},
+        {"DriveExportFormats=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", L"too long",
+         "Too long export formats"},
+    };
+    for (size_t i = 0; i < _countof(bad_options); ++i) {
+        snprintf(ini, sizeof(ini), "[Configs]\r\nMine=rclone.conf\r\n[Config: Mine]\r\n%s\r\n", bad_options[i].line);
+        e = load_entry(plugin_dir, ini, L"Mine", &cfg);
+        EXPECT_TRUE(e && wcsstr(e->settings_error, bad_options[i].in_error) != NULL && e->connect_timeout_s == 0 &&
+                        e->low_level_retries == -1 && e->drive_export_formats[0] == L'\0',
+                    bad_options[i].what);
+        config_free(&cfg);
+    }
+
     /* An empty value is not set but still the first occurrence */
     e = load_entry(plugin_dir,
                    "[Configs]\r\nMine=rclone.conf\r\n[Config: Mine]\r\nPasswordCommand=\r\nPasswordCommand=pwtool\r\n",
@@ -1373,6 +1483,7 @@ int main(void) {
     test_logging();
     test_password_timeout_setting();
     test_plain_file_names();
+    test_wildcard_match();
     test_config_sections();
 
     RemoveDirectoryW(user_dir);

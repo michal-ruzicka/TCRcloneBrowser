@@ -52,7 +52,22 @@ because Total Commander enables an operation as soon as its symbol exists.
 - `[Settings]`: `RclonePath`, `RootName`, `PasswordTimeoutSeconds` (1800),
   `PasswordTimeoutResetOnUse` (no), `ListingCacheSeconds` (300),
   `ConnectionLog` (yes). `[Logging] LogPath`. `[Configs] <alias>=<file>`.
-  `[Config: <alias>] PasswordCommand=`. The first occurrence of a key wins.
+  `[Config: <alias>] PasswordCommand=`, `ServerModTime=` (remote name
+  patterns, `*`/`?`, case ignored, `yes` = all: `--use-server-modtime`
+  avoids S3's HEAD per object). The maintainer wants it in the plugin, not as
+  `override.use_server_modtime` in rclone.conf: rclone used on its own keeps
+  real times for copying and syncing. `NoModTime=` (patterns, `lsjson
+  --no-modtime`, wins over ServerModTime), `ConnectTimeoutSeconds`,
+  `LowLevelRetries` (fail fast while browsing), `DriveSkipGdocs`,
+  `DriveSkipShortcuts`, `DriveSharedWithMe`, `DriveTrashedOnly`,
+  `DriveExportFormats` (per alias: a second alias on the same file browses
+  it differently). Each maps to one option in `RcloneOptions`
+  (`rclone_cli.c` writes it; export formats are re-checked there). Filters
+  (`--exclude`, `--max-age`) are left out on purpose: rclone applies them
+  after the backend sent the whole folder (only name filters spare S3's
+  per-object HEAD, which ServerModTime/NoModTime already do). The
+  first occurrence of a key wins. Options reaching rclone are a fixed list;
+  never pass free-form flags from the INI.
 - Path settings: environment variables expanded (an unset variable is an
   error, not a literal), then a full path or one relative to the **plugin
   folder** (`LogPath` must be a full path) - never to the current directory, which follows the panel. Files
