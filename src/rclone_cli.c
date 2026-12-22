@@ -1,0 +1,1450 @@
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#include "rclone_cli.h"
+#include "fsplugin.h"
+#if defined(_DEBUG) && !defined(__SANITIZE_ADDRESS__)
+#define _CRTDBG_MAP_ALLOC
+#include <stdlib.h>
+#include <crtdbg.h>
+#else
+#include <stdlib.h>
+#endif
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <wchar.h>
+#include "json.h"
+#include "config.h"
+#include "listing.h"
+#include "log.h"
+
+/* Maximum accepted WFX path length in UTF-16 units (Total Commander allows 1023) */
+#define MAX_WFX_PATH 1024
+/* "<remote>:" and a WFX path */
+#define MAX_REMOTE_PATH (MAX_WFX_PATH + MAX_PATH + 2)
+/* CreateProcessW command line limit in UTF-16 units */
+#define MAX_CMDLINE_CHARS 32767
+/* Buffer size requested for the child's stdout pipe */
+#define STDOUT_PIPE_BYTES (1024u * 1024u)
+/* Poll interval for the cancellation callback while rclone is running */
+#define CANCEL_POLL_MS 100
+/* Output of `listremotes` and `lsjson --stat` kept at most (a listing is streamed instead) */
+#define SMALL_OUTPUT_MAX_BYTES (16u * 1024u * 1024u)
+
+/* ------------------------------------------------------------------------------------------ */
+/* Small helpers                                                                              */
+/* ------------------------------------------------------------------------------------------ */
+
+/* Converts UTF-8 to UTF-16, truncating (never failing) when dst is too small */
+static void utf8_to_wide_trunc(const char* src, WCHAR* dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    dst[0] = L'\0';
+    if (!src) return;
+
+    size_t len = strlen(src);
+    if (len > cap - 1) {
+        len = cap - 1;
+        /* Cut before a character, not inside it, which would end the text in U+FFFD */
+        while (len > 0 && ((unsigned char)src[len] & 0xC0) == 0x80) --len;
+    }
+    int n = MultiByteToWideChar(CP_UTF8, 0, src, (int)len, dst, (int)(cap - 1));
+    dst[n > 0 ? n : 0] = L'\0';
+}
+
+/* A macro, not a function: /analyze (C6387) then sees the NULL test where the string is used */
+#define has_text(s) ((s) != NULL && (s)[0] != L'\0')
+
+typedef enum {
+    PWC_PLAIN = 0,
+    PWC_SPACE,
+    PWC_TAB,
+    PWC_LINE_BREAK,
+    PWC_CONTROL,
+    PWC_NBSP,
+    PWC_UNUSUAL_SPACE,
+    PWC_INVISIBLE,
+    PWC_COUNT
+} PasswordCharClass;
+
+static PasswordCharClass classify_password_char(WCHAR c) {
+    if (c == L' ') return PWC_SPACE;
+    if (c == L'\t') return PWC_TAB;
+    if (c == L'\r' || c == L'\n' || c == 0x0B || c == 0x0C || c == 0x85 || c == 0x2028 || c == 0x2029) {
+        return PWC_LINE_BREAK;
+    }
+    if (c < 0x20 || (c >= 0x7F && c <= 0x9F)) return PWC_CONTROL;
+    if (c == 0xA0 || c == 0x2007 || c == 0x202F) return PWC_NBSP;
+    if (c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x205F || c == 0x3000) return PWC_UNUSUAL_SPACE;
+    if (c == 0xAD || c == 0x180E || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) ||
+        (c >= 0x2060 && c <= 0x2064) || c == 0xFEFF) {
+        return PWC_INVISIBLE;
+    }
+    return PWC_PLAIN;
+}
+
+static const WCHAR* const kPasswordCharNames[PWC_COUNT] = {
+    L"", L"a space", L"a tab", L"a line break", L"a control character", L"a non-breaking space",
+    L"an unusual space character", L"an invisible character (such as a zero-width space)"
+};
+
+/* Appends "; <verb> <name>" (truncating, never failing) */
+static void append_phrase(WCHAR* out, size_t cap, const WCHAR* verb, PasswordCharClass cls) {
+    size_t len = wcslen(out);
+    if (len + 1 >= cap) return;
+    _snwprintf_s(out + len, cap - len, _TRUNCATE, L"%ls%ls %ls", len > 0 ? L"; " : L"", verb,
+                 kPasswordCharNames[cls]);
+}
+
+BOOL rclone_describe_password(const WCHAR* password, WCHAR* out, size_t cap) {
+    if (!out || cap == 0) return FALSE;
+    out[0] = L'\0';
+    size_t n = password ? wcslen(password) : 0;
+    if (n == 0) return FALSE;
+
+    PasswordCharClass first = classify_password_char(password[0]);
+    PasswordCharClass last  = n > 1 ? classify_password_char(password[n - 1]) : PWC_PLAIN;
+    BOOL inner[PWC_COUNT]   = {FALSE};
+    for (size_t i = 1; i + 1 < n; ++i) {
+        inner[classify_password_char(password[i])] = TRUE;
+    }
+
+    if (first != PWC_PLAIN) append_phrase(out, cap, L"starts with", first);
+    if (last != PWC_PLAIN) append_phrase(out, cap, L"ends with", last);
+    for (int cls = PWC_TAB; cls < PWC_COUNT; ++cls) { /* Inner ordinary spaces are fine */
+        if (inner[cls] && cls != (int)first && cls != (int)last) {
+            append_phrase(out, cap, L"contains", (PasswordCharClass)cls);
+        }
+    }
+    return out[0] != L'\0';
+}
+
+WCHAR* rclone_quote_arg(const WCHAR* arg) {
+    if (!arg) return NULL;
+
+    /* Worst case: every character doubled (quotes/backslashes) plus 2 quotes and NUL */
+    WCHAR* out = (WCHAR*)malloc((wcslen(arg) * 2 + 3) * sizeof(WCHAR));
+    if (!out) return NULL;
+
+    size_t o = 0;
+    out[o++] = L'"';
+    for (size_t i = 0;;) {
+        size_t backslashes = 0;
+        while (arg[i] == L'\\') {
+            backslashes++;
+            i++;
+        }
+        if (arg[i] == L'\0') { /* Backslashes before the closing quote must be doubled */
+            for (size_t k = 0; k < backslashes * 2; ++k) out[o++] = L'\\';
+            break;
+        }
+        if (arg[i] == L'"') { /* Backslashes before an embedded quote are doubled, quote escaped */
+            for (size_t k = 0; k < backslashes * 2 + 1; ++k) out[o++] = L'\\';
+        } else {
+            for (size_t k = 0; k < backslashes; ++k) out[o++] = L'\\';
+        }
+        out[o++] = arg[i++];
+    }
+    out[o++] = L'"';
+    out[o] = L'\0';
+    return out;
+}
+
+/* One component (len UTF-16 units) as UTF-8 into out; FALSE when it does not convert or fit */
+static BOOL component_utf8(const WCHAR* comp, size_t len, char* out, size_t cap, size_t* out_len) {
+    int n = len == 0 ? 0 : WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, comp, (int)len, out, (int)cap - 1, NULL, NULL);
+    if (n <= 0) return FALSE;
+    out[n]   = '\0';
+    *out_len = (size_t)n;
+    return TRUE;
+}
+
+BOOL rclone_remote_path(const WCHAR* remote, const WCHAR* subpath, WCHAR* out, size_t cap) {
+    if (!remote || !out || cap == 0) return FALSE;
+    out[0] = L'\0';
+    char name[LISTING_NAME_BYTES];
+    size_t name_len = 0;
+    if (!component_utf8(remote, wcslen(remote), name, sizeof(name), &name_len) ||
+        !listing_remote_name_valid(name, name_len)) {
+        return FALSE;
+    }
+    size_t o = wcslen(remote);
+    if (o + 2 > cap) return FALSE;
+    wmemcpy(out, remote, o);
+    out[o++] = L':';
+    out[o]   = L'\0';
+
+    BOOL first = TRUE;
+    for (const WCHAR* p = subpath ? subpath : L""; *p != L'\0';) {
+        while (*p == L'\\') p++;
+        const WCHAR* start = p;
+        while (*p != L'\0' && *p != L'\\') p++;
+        size_t len = (size_t)(p - start);
+        if (len == 0) break;
+        char comp[LISTING_NAME_BYTES];
+        size_t comp_len = 0;
+        if (len >= MAX_PATH || !component_utf8(start, len, comp, sizeof(comp), &comp_len) ||
+            !listing_name_usable(comp, comp_len) || o + len + 2 > cap) {
+            out[0] = L'\0';
+            return FALSE;
+        }
+        if (!first) out[o++] = L'/';
+        wmemcpy(out + o, start, len);
+        o += len;
+        out[o] = L'\0';
+        first  = FALSE;
+    }
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Child process execution                                                                    */
+/* ------------------------------------------------------------------------------------------ */
+
+/* Growable NUL-terminated byte buffer used to capture the child's output streams */
+typedef struct {
+    char* data;
+    size_t len;
+    size_t cap;
+} ByteBuf;
+
+/* Makes room for n more bytes plus the terminating NUL */
+static BOOL bytebuf_reserve(ByteBuf* b, size_t n) {
+    if (b->len + n + 1 > b->cap) {
+        if (n > SIZE_MAX / 2 - b->len) return FALSE; /* The doubling below would wrap around */
+        size_t new_cap = b->cap ? b->cap : 4096;
+        while (b->len + n + 1 > new_cap) new_cap *= 2;
+        char* p = (char*)realloc(b->data, new_cap);
+        if (!p) return FALSE;
+        b->data = p;
+        b->cap  = new_cap;
+    }
+    return TRUE;
+}
+
+static BOOL bytebuf_append(ByteBuf* b, const char* src, size_t n) {
+    if (!bytebuf_reserve(b, n)) return FALSE;
+    memcpy(b->data + b->len, src, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+    return TRUE;
+}
+
+/*
+ * Moves the bytes currently available in a pipe into buf, at most DRAIN_SLICE_BYTES per call so that
+ * the caller still checks the timeout and ESC while a child floods its output. Sets *eof once the
+ * pipe is closed. Beyond `keep_max` bytes in buf (0: no limit) the rest is read and dropped; every
+ * byte read, kept or not, is added to *total.
+ */
+#define DRAIN_SLICE_BYTES (1024u * 1024u)
+#define DRAIN_READ_BYTES  (64u * 1024u) /* At most per ReadFile, straight into the buffer */
+#define STDERR_KEEP_BYTES (1024u * 1024u)       /* Enough for any error message; the rest is read and dropped */
+#define STREAM_LINE_MAX_BYTES (16u * 1024u * 1024u) /* A streamed stdout line longer than this fails the command */
+static BOOL drain_pipe(HANDLE pipe, ByteBuf* buf, BOOL* eof, size_t keep_max, size_t* total) {
+    char discard[4096];
+    for (size_t taken = 0; !*eof && taken < DRAIN_SLICE_BYTES;) {
+        DWORD avail = 0;
+        DWORD got = 0;
+        if (!PeekNamedPipe(pipe, NULL, 0, NULL, &avail, NULL)) {
+            *eof = TRUE; /* ERROR_BROKEN_PIPE: writer closed */
+            break;
+        }
+        if (avail == 0) break;
+        BOOL keep = keep_max == 0 || buf->len < keep_max;
+        DWORD want = avail < DRAIN_READ_BYTES ? avail : DRAIN_READ_BYTES;
+        if (!keep && want > sizeof(discard)) want = (DWORD)sizeof(discard);
+        if (keep && !bytebuf_reserve(buf, want)) return FALSE;
+        if (!ReadFile(pipe, keep ? buf->data + buf->len : discard, want, &got, NULL) || got == 0) {
+            *eof = TRUE;
+            break;
+        }
+        if (keep) {
+            buf->len += got;
+            buf->data[buf->len] = '\0';
+        }
+        taken += got;
+        *total += got;
+    }
+    return TRUE;
+}
+
+static BOOL starts_with_env_key(const WCHAR* entry, const WCHAR* prefix) {
+    return _wcsnicmp(entry, prefix, wcslen(prefix)) == 0;
+}
+
+/*
+ * Builds a UTF-16 environment block: the parent environment (Go needs SystemRoot, APPDATA, TEMP...)
+ * without any RCLONE_* variable, plus the configuration password as RcloneAccess describes it. The
+ * caller must wipe the block with SecureZeroMemory before releasing it.
+ */
+static WCHAR* build_child_environment(const RcloneAccess* access, size_t* out_chars) {
+    *out_chars = 0;
+    const struct {
+        const WCHAR* name;
+        const WCHAR* value;
+    } vars[] = {
+        {L"RCLONE_CONFIG_PASS", access ? access->password : NULL},
+        {L"RCLONE_PASSWORD_COMMAND", access ? access->password_command : NULL},
+    };
+    LPWCH parent_env = GetEnvironmentStringsW();
+    size_t total_cap = 1; /* Block terminator */
+
+    for (const WCHAR* p = parent_env; p && *p != L'\0'; p += wcslen(p) + 1) {
+        total_cap += wcslen(p) + 1;
+    }
+    for (size_t i = 0; i < _countof(vars); ++i) {
+        if (has_text(vars[i].value)) total_cap += wcslen(vars[i].name) + 1 + wcslen(vars[i].value) + 1;
+    }
+
+    WCHAR* block = (WCHAR*)calloc(total_cap, sizeof(WCHAR));
+    if (!block) {
+        if (parent_env) FreeEnvironmentStringsW(parent_env);
+        return NULL;
+    }
+
+    size_t offset = 0;
+    for (const WCHAR* p = parent_env; p && *p != L'\0'; p += wcslen(p) + 1) {
+        if (!starts_with_env_key(p, L"RCLONE_")) {
+            size_t len = wcslen(p) + 1;
+            wmemcpy(block + offset, p, len);
+            offset += len;
+        }
+    }
+    if (parent_env) FreeEnvironmentStringsW(parent_env);
+
+    for (size_t i = 0; i < _countof(vars); ++i) {
+        if (!has_text(vars[i].value)) continue;
+        int n = swprintf_s(block + offset, total_cap - offset, L"%ls=%ls", vars[i].name, vars[i].value);
+        if (n < 0) {
+            SecureZeroMemory(block, total_cap * sizeof(WCHAR));
+            free(block);
+            return NULL;
+        }
+        offset += (size_t)n + 1;
+    }
+
+    block[offset++] = L'\0'; /* Block terminator */
+    *out_chars = offset;
+    return block;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Diagnostic log (off unless [Logging] LogPath is set). Never logs the password itself.      */
+/* ------------------------------------------------------------------------------------------ */
+
+static const WCHAR* result_name(RcloneResult r) {
+    switch (r) {
+        case RCLONE_OK: return L"OK";
+        case RCLONE_ERR_INVALID_ARG: return L"invalid argument";
+        case RCLONE_ERR_SPAWN_FAILED: return L"rclone.exe could not be started";
+        case RCLONE_ERR_OUT_OF_MEMORY: return L"out of memory";
+        case RCLONE_ERR_PASSWORD_NEEDED: return L"the configuration is encrypted and no password was given";
+        case RCLONE_ERR_WRONG_PASSWORD: return L"wrong configuration password";
+        case RCLONE_ERR_PATH_NOT_FOUND: return L"not found";
+        case RCLONE_ERR_NOT_A_FILE: return L"a folder, not a file";
+        case RCLONE_ERR_CLI_FAILED: return L"rclone failed";
+        case RCLONE_ERR_JSON_PARSE: return L"unexpected rclone output";
+        case RCLONE_ERR_TOO_MANY: return L"too many entries";
+        case RCLONE_ERR_LOCAL_WRITE: return L"local write failed";
+        case RCLONE_ERR_TIMEOUT: return L"timeout";
+        case RCLONE_ERR_CANCELLED: return L"cancelled";
+    }
+    return L"unknown";
+}
+
+/* Logs the command about to run and how the configuration password is given (its length only) */
+static void log_rclone_start(const WCHAR* cmd_line, const RcloneAccess* access) {
+    if (!log_enabled()) return;
+    log_write(L"rclone run: %ls", cmd_line);
+    if (!access) return;
+    if (has_text(access->password)) {
+        log_write(L"  RCLONE_CONFIG_PASS: %u characters", (unsigned)wcslen(access->password));
+    }
+    if (has_text(access->password_command)) log_write(L"  RCLONE_PASSWORD_COMMAND: %ls", access->password_command);
+}
+
+/* Logs how a run ended, with rclone's stderr (line breaks shown as " | ") */
+static void log_rclone_end(RcloneResult result, BOOL exited, DWORD exit_code, ULONGLONG start, const ByteBuf* err) {
+    if (!log_enabled()) return;
+    ULONGLONG ms = GetTickCount64() - start;
+    if (exited) {
+        log_write(L"  exit code %lu after %llu ms: %ls", exit_code, ms, result_name(result));
+    } else {
+        log_write(L"  ended after %llu ms: %ls", ms, result_name(result));
+    }
+    if (err && err->data && err->len > 0) {
+        WCHAR text[LOG_MAX_LINE - 128];
+        utf8_to_wide_trunc(err->data, text, _countof(text));
+        WCHAR flat[LOG_MAX_LINE - 128];
+        size_t o = 0;
+        for (const WCHAR* p = text; *p && o + 4 < _countof(flat); ++p) {
+            if (*p == L'\r') continue;
+            if (*p == L'\n') {
+                if (p[1] != L'\0') {
+                    flat[o++] = L' ';
+                    flat[o++] = L'|';
+                    flat[o++] = L' ';
+                }
+                continue;
+            }
+            flat[o++] = *p;
+        }
+        flat[o] = L'\0';
+        log_write(L"  stderr: %ls", flat);
+    }
+}
+
+/*
+ * A job object that ends every process in it when its last handle is closed, with `process` in it,
+ * or NULL when that is not possible (Windows 7 inside another job that allows no nesting); the
+ * caller then has the process alone to terminate
+ */
+static HANDLE contain_in_job(HANDLE process) {
+    HANDLE job = CreateJobObjectW(NULL, NULL); /* Not inheritable */
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+    memset(&limits, 0, sizeof(limits));
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (job && SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) &&
+        AssignProcessToJobObject(job, process)) {
+        return job;
+    }
+    log_write(L"  rclone runs outside a job object (Windows error %lu): processes it starts may outlive it",
+              GetLastError());
+    if (job) CloseHandle(job);
+    return NULL;
+}
+
+/* Ends rclone and, with a job, every process it started (a password command, ssh) */
+static void terminate_tree(HANDLE job, HANDLE process) {
+    if (!job || !TerminateJobObject(job, 1)) TerminateProcess(process, 1);
+    WaitForSingleObject(process, 5000);
+}
+
+/*
+ * The folder of `exe` (with its trailing separator dropped) for the child's current directory:
+ * never the panel's folder, which Total Commander's current directory follows. rclone resolves a
+ * local remote's relative path against it.
+ */
+static BOOL exe_folder(const WCHAR* exe, WCHAR* out, size_t cap) {
+    const WCHAR* sep = wcsrchr(exe, L'\\');
+    if (!sep) return FALSE;
+    size_t len = (size_t)(sep - exe);
+    if (len == 0 || len + 2 > cap) return FALSE;
+    wmemcpy(out, exe, len);
+    out[len] = L'\0';
+    if (len == 2 && out[1] == L':') wcscat_s(out, cap, L"\\"); /* "C:" alone means C:'s current folder */
+    return TRUE;
+}
+
+/*
+ * Starts cmd_line hidden with stdin=NUL and stdout/stderr redirected to two anonymous pipes.
+ * rclone inherits only these three handles (PROC_THREAD_ATTRIBUTE_HANDLE_LIST), never unrelated
+ * inheritable handles of Total Commander. The list does not protect the other direction: a child
+ * another thread of the host starts with bInheritHandles in the meantime can inherit the write
+ * ends and keep them open. That is harmless only because collect_output() and the copy loop end
+ * when rclone exits, not at EOF; keep it that way.
+ *
+ * rclone starts suspended and runs only once it is in its own job object (*out_job, NULL if that
+ * failed; see contain_in_job), so everything it starts is in the job too: terminate_tree() ends
+ * them all on ESC or a timeout, closing the job handle ends what is left once rclone has exited,
+ * and Total Commander exiting closes the handle as well.
+ */
+static BOOL spawn_hidden(
+    WCHAR* cmd_line,
+    WCHAR* env_block,
+    const WCHAR* current_dir,
+    HANDLE* out_read,
+    HANDLE* err_read,
+    PROCESS_INFORMATION* pi,
+    HANDLE* out_job
+) {
+    *out_job = NULL;
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength        = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE out_r = NULL, out_w = NULL, err_r = NULL, err_w = NULL;
+    HANDLE in_nul = INVALID_HANDLE_VALUE;
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = NULL;
+    BOOL attrs_ready = FALSE;
+    BOOL ok = FALSE;
+
+    if (!CreatePipe(&out_r, &out_w, &sa, STDOUT_PIPE_BYTES) || !CreatePipe(&err_r, &err_w, &sa, 0)) goto done;
+    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
+
+    in_nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (in_nul == INVALID_HANDLE_VALUE) goto done;
+
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size); /* Fails by design: size query */
+    attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_size);
+    if (!attrs || !InitializeProcThreadAttributeList(attrs, 1, 0, &attr_size)) goto done;
+    attrs_ready = TRUE;
+
+    HANDLE inherit[3] = {in_nul, out_w, err_w};
+    if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit,
+                                   sizeof(inherit), NULL, NULL)) {
+        goto done;
+    }
+
+    STARTUPINFOEXW si;
+    memset(&si, 0, sizeof(si));
+    si.StartupInfo.cb          = sizeof(si);
+    si.StartupInfo.dwFlags     = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.StartupInfo.wShowWindow = SW_HIDE;
+    si.StartupInfo.hStdInput   = in_nul;
+    si.StartupInfo.hStdOutput  = out_w;
+    si.StartupInfo.hStdError   = err_w;
+    si.lpAttributeList         = attrs;
+
+    memset(pi, 0, sizeof(*pi));
+    ok = CreateProcessW(NULL, cmd_line, NULL, NULL, TRUE,
+                        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
+                        env_block, current_dir, &si.StartupInfo, pi);
+    if (ok) {
+        *out_job = contain_in_job(pi->hProcess);
+        ResumeThread(pi->hThread);
+    }
+
+done:
+    if (attrs_ready) DeleteProcThreadAttributeList(attrs);
+    free(attrs);
+    /* Child-side ends must be closed in the parent so EOF is observable */
+    if (out_w) CloseHandle(out_w);
+    if (err_w) CloseHandle(err_w);
+    if (in_nul != INVALID_HANDLE_VALUE) CloseHandle(in_nul);
+    if (ok) {
+        *out_read = out_r;
+        *err_read = err_r;
+    } else {
+        if (out_r) CloseHandle(out_r);
+        if (err_r) CloseHandle(err_r);
+    }
+    return ok;
+}
+
+/*
+ * Passes the complete lines in `buf` to `proc` and drops them from the buffer (all of it when the
+ * child has exited, `last`), so a streamed stdout never grows beyond one line
+ */
+static RcloneResult deliver_lines(ByteBuf* buf, RcloneLineProc proc, void* ctx, BOOL last) {
+    size_t start = 0;
+    for (;;) {
+        const char* nl = (const char*)memchr(buf->data + start, '\n', buf->len - start);
+        if (!nl) break;
+        size_t len = (size_t)(nl - (buf->data + start));
+        RcloneResult r = proc(buf->data + start, len, ctx);
+        if (r != RCLONE_OK) return r;
+        start += len + 1;
+    }
+    if (last && start < buf->len) {
+        RcloneResult r = proc(buf->data + start, buf->len - start, ctx);
+        if (r != RCLONE_OK) return r;
+        start = buf->len;
+    }
+    if (start > 0) {
+        memmove(buf->data, buf->data + start, buf->len - start);
+        buf->len -= start;
+        buf->data[buf->len] = '\0';
+    }
+    return RCLONE_OK;
+}
+
+/*
+ * Reads both pipes until the child exits (no deadlock if one stream fills up), honouring the
+ * optional timeout and cancellation callback. The child is NOT terminated here. Without a line
+ * consumer, stdout beyond SMALL_OUTPUT_MAX_BYTES fails the command (RCLONE_ERR_OUT_OF_MEMORY).
+ */
+static RcloneResult collect_output(
+    HANDLE process,
+    HANDLE out_pipe,
+    HANDLE err_pipe,
+    const RcloneExecOptions* options,
+    ByteBuf* out,
+    ByteBuf* err
+) {
+    ULONGLONG start = GetTickCount64();
+    ULONGLONG last_poll = start;
+    BOOL out_eof = FALSE, err_eof = FALSE;
+    RcloneLineProc line_proc = options ? options->line_proc : NULL;
+
+    for (BOOL exited = FALSE;;) {
+        size_t got = 0; /* Bytes read in this pass, also those of stderr beyond STDERR_KEEP_BYTES */
+        if (!drain_pipe(out_pipe, out, &out_eof, 0, &got) ||
+            !drain_pipe(err_pipe, err, &err_eof, STDERR_KEEP_BYTES, &got)) {
+            return RCLONE_ERR_OUT_OF_MEMORY;
+        }
+        BOOL got_data = got != 0;
+        if (line_proc) {
+            RcloneResult r = deliver_lines(out, line_proc, options->line_ctx, FALSE);
+            if (r != RCLONE_OK) return r;
+            if (out->len > STREAM_LINE_MAX_BYTES) return RCLONE_ERR_JSON_PARSE; /* No line is that long */
+        } else if (out->len > SMALL_OUTPUT_MAX_BYTES) {
+            return RCLONE_ERR_OUT_OF_MEMORY;
+        }
+
+        /*
+         * After the exit, read on until the pipes hold nothing more (a slice is at most 1 MiB); the
+         * timeout and ESC still apply, as a helper rclone started may hold the pipes and keep writing
+         */
+        if (exited) {
+            if (!got_data) return line_proc ? deliver_lines(out, line_proc, options->line_ctx, TRUE) : RCLONE_OK;
+        } else if (!got_data && WaitForSingleObject(process, 20) == WAIT_OBJECT_0) {
+            /* Only sleep when idle; wake immediately when the child exits */
+            exited = TRUE;
+            continue;
+        }
+
+        if (options) {
+            ULONGLONG now = GetTickCount64();
+            if (options->timeout_ms != 0 && now - start >= options->timeout_ms) {
+                return RCLONE_ERR_TIMEOUT;
+            }
+            if (options->cancel_proc && now - last_poll >= CANCEL_POLL_MS) {
+                last_poll = now;
+                if (options->cancel_proc(options->cancel_ctx)) return RCLONE_ERR_CANCELLED;
+            }
+        }
+    }
+}
+
+/*
+ * What rclone's JSON log (--use-json-log, one object per line on stderr) says went wrong: the
+ * "msg" of the first "critical" line, else of the first "error" line, else of the first line with
+ * any message. FALSE when stderr holds no such line.
+ */
+static BOOL find_log_message(const char* text, WCHAR* dst, size_t cap) {
+    static const char* const kLevels[] = {"critical", "error", NULL};
+    for (size_t level = 0; level < _countof(kLevels); ++level) {
+        for (const char* line = text; line && *line != '\0';) {
+            const char* next = strchr(line, '\n');
+            size_t len = next ? (size_t)(next - line) : strlen(line);
+            if (len > 0 && *line == '{') {
+                JsonDoc* doc = json_parse(line, len);
+                const char* lvl = json_string(json_object_get(json_root(doc), "level"));
+                const char* msg = json_string(json_object_get(json_root(doc), "msg"));
+                if (msg && msg[0] != '\0' && (!kLevels[level] || (lvl && strcmp(lvl, kLevels[level]) == 0))) {
+                    utf8_to_wide_trunc(msg, dst, cap);
+                    json_free(doc);
+                    return TRUE;
+                }
+                json_free(doc);
+            }
+            line = next ? next + 1 : NULL;
+        }
+    }
+    return FALSE;
+}
+
+/*
+ * The failure rclone reports about the configuration file itself: a "critical" log line whose
+ * message starts with "Failed to load config file" (config/config.go). Only that line is looked at,
+ * so the name of a file on the remote, which may appear in other messages, cannot decide it.
+ */
+static RcloneResult config_failure(const char* text) {
+    static const char kPrefix[] = "Failed to load config file";
+    RcloneResult result = RCLONE_OK;
+    for (const char* line = text; line && *line != '\0' && result == RCLONE_OK;) {
+        const char* next = strchr(line, '\n');
+        size_t len = next ? (size_t)(next - line) : strlen(line);
+        if (len > 0 && *line == '{') {
+            JsonDoc* doc = json_parse(line, len);
+            const char* lvl = json_string(json_object_get(json_root(doc), "level"));
+            const char* msg = json_string(json_object_get(json_root(doc), "msg"));
+            if (lvl && msg && strcmp(lvl, "critical") == 0 && strncmp(msg, kPrefix, sizeof(kPrefix) - 1) == 0) {
+                if (strstr(msg, "not allowed to ask for password")) {
+                    result = RCLONE_ERR_PASSWORD_NEEDED;
+                } else if (strstr(msg, "unable to decrypt configuration")) {
+                    result = RCLONE_ERR_WRONG_PASSWORD;
+                } else {
+                    result = RCLONE_ERR_CLI_FAILED;
+                }
+            }
+            json_free(doc);
+        }
+        line = next ? next + 1 : NULL;
+    }
+    return result;
+}
+
+/*
+ * The result of an rclone run that exited with `exit_code` != 0. Exit codes 3 and 4 are rclone's
+ * "directory not found" and "file not found"; an unknown remote is a critical "didn't find section
+ * in config file"; everything about the configuration file comes from config_failure().
+ */
+static RcloneResult classify_failure(DWORD exit_code, const char* err_text) {
+    RcloneResult config = config_failure(err_text);
+    if (config != RCLONE_OK) return config;
+    if (exit_code == 3 || exit_code == 4) return RCLONE_ERR_PATH_NOT_FOUND;
+    if (err_text && strstr(err_text, "\"level\":\"critical\"") && strstr(err_text, "didn't find section in config file")) {
+        return RCLONE_ERR_PATH_NOT_FOUND;
+    }
+    return RCLONE_ERR_CLI_FAILED;
+}
+
+/*
+ * Says which binary could not be started and why ("Cannot start C:\x\rclone.exe: The specified
+ * executable is not a valid application for this OS platform. (Windows error 193)"); the reason is
+ * in the system language
+ */
+static void describe_spawn_failure(const WCHAR* exe, DWORD error, WCHAR* dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    WCHAR reason[256] = {0};
+    /* Some texts name the file as %1 ("%1 is not a valid Win32 application."): fill in the path */
+    DWORD_PTR inserts[9];
+    for (size_t i = 0; i < _countof(inserts); ++i) inserts[i] = (DWORD_PTR)exe;
+    DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_ARGUMENT_ARRAY, NULL, error, 0, reason,
+                             _countof(reason), (va_list*)inserts);
+    while (n > 0 && (reason[n - 1] == L'\r' || reason[n - 1] == L'\n' || reason[n - 1] == L' ')) {
+        reason[--n] = L'\0';
+    }
+    if (n > 0) {
+        _snwprintf_s(dst, cap, _TRUNCATE, L"Cannot start %ls: %ls (Windows error %lu)", exe, reason, error);
+    } else {
+        _snwprintf_s(dst, cap, _TRUNCATE, L"Cannot start %ls (Windows error %lu).", exe, error);
+    }
+    log_write(L"  %ls", dst);
+}
+
+/*
+ * TRUE when `exe` may be handed to CreateProcessW; otherwise `err` says why. A path that is not
+ * absolute would make CreateProcess search the current directory. A file without a PE header (the
+ * "MZ" stub pointing at "PE\0\0") is not a Windows program: 64-bit Windows would take it for a
+ * 16-bit DOS program and show its modal "Unsupported 16-Bit Application" dialog, which stops the
+ * calling thread until someone clicks it. A file that cannot be opened is left to CreateProcessW,
+ * which reports why.
+ */
+static BOOL exe_startable(const WCHAR* exe, WCHAR* err, size_t err_capacity) {
+    if (!config_is_absolute_path(exe)) {
+        describe_spawn_failure(exe, ERROR_BAD_PATHNAME, err, err_capacity);
+        return FALSE;
+    }
+    HANDLE h = CreateFileW(exe, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return TRUE;
+    BYTE dos[64];
+    BYTE signature[4];
+    DWORD got = 0;
+    BOOL is_pe = FALSE;
+    if (ReadFile(h, dos, sizeof(dos), &got, NULL) && got == sizeof(dos) && dos[0] == 'M' && dos[1] == 'Z') {
+        LONG pe_offset = 0;
+        memcpy(&pe_offset, dos + 0x3C, sizeof(pe_offset));
+        LARGE_INTEGER at;
+        at.QuadPart = pe_offset;
+        is_pe = pe_offset > 0 && SetFilePointerEx(h, at, NULL, FILE_BEGIN) &&
+                ReadFile(h, signature, sizeof(signature), &got, NULL) && got == sizeof(signature) &&
+                memcmp(signature, "PE\0\0", sizeof(signature)) == 0;
+    }
+    CloseHandle(h);
+    if (!is_pe && err && err_capacity > 0) {
+        _snwprintf_s(err, err_capacity, _TRUNCATE, L"Cannot start %ls: it is not a Windows program.", exe);
+        log_write(L"  %ls", err);
+    }
+    return is_pe;
+}
+
+/* Builds a human-readable failure reason from rclone's streams (its JSON log preferred) */
+static void build_error_message(const ByteBuf* out, const ByteBuf* err, WCHAR* dst, size_t cap) {
+    if (err->data && find_log_message(err->data, dst, cap)) return;
+    utf8_to_wide_trunc(err->len > 0 ? err->data : out->data, dst, cap);
+    for (size_t n = wcslen(dst); n > 0 && (dst[n - 1] == L'\r' || dst[n - 1] == L'\n'); --n) {
+        dst[n - 1] = L'\0';
+    }
+}
+
+/*
+ * The command line "<exe>" --config "<file>" --ask-password=false --use-json-log <args> on the
+ * heap, or NULL (`*result` says why)
+ */
+static WCHAR* build_command_line(const WCHAR* exe, const RcloneAccess* access, const WCHAR* args, RcloneResult* result) {
+    *result = RCLONE_ERR_OUT_OF_MEMORY;
+    WCHAR* config = NULL;
+    if (access && has_text(access->config_path)) {
+        config = rclone_quote_arg(access->config_path);
+        if (!config) return NULL;
+    }
+    static const WCHAR kGlobal[] = L"--ask-password=false --use-json-log ";
+    size_t chars = wcslen(exe) + (config ? wcslen(config) + 10 : 0) + wcslen(kGlobal) + wcslen(args) + 4;
+    if (chars > MAX_CMDLINE_CHARS) {
+        free(config);
+        *result = RCLONE_ERR_INVALID_ARG;
+        return NULL;
+    }
+    WCHAR* cmd = (WCHAR*)malloc(chars * sizeof(WCHAR));
+    if (cmd) {
+        swprintf_s(cmd, chars, L"\"%ls\" %ls%ls%ls%ls", exe, config ? L"--config " : L"", config ? config : L"",
+                   config ? L" " : L"", kGlobal);
+        wcscat_s(cmd, chars, args);
+    }
+    free(config);
+    return cmd;
+}
+
+RcloneResult rclone_exec_command(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const WCHAR* args,
+    const RcloneExecOptions* options,
+    RcloneCommandOutput* out_result
+) {
+    if (!rclone_exe || !args || !out_result) return RCLONE_ERR_INVALID_ARG;
+    memset(out_result, 0, sizeof(RcloneCommandOutput));
+
+    /* Neither a relative name (current directory search) nor a file that is no Windows program */
+    if (!exe_startable(rclone_exe, out_result->error_message, _countof(out_result->error_message))) {
+        return RCLONE_ERR_SPAWN_FAILED;
+    }
+    WCHAR folder[CONFIG_MAX_PATH];
+    if (!exe_folder(rclone_exe, folder, _countof(folder))) return RCLONE_ERR_INVALID_ARG;
+
+    RcloneResult result = RCLONE_OK;
+    WCHAR* cmd_line = build_command_line(rclone_exe, access, args, &result);
+    if (!cmd_line) return result;
+
+    size_t env_chars = 0;
+    WCHAR* env_block = build_child_environment(access, &env_chars);
+    if (!env_block) {
+        free(cmd_line);
+        return RCLONE_ERR_OUT_OF_MEMORY;
+    }
+
+    HANDLE out_pipe = NULL, err_pipe = NULL, job = NULL;
+    PROCESS_INFORMATION pi;
+    ULONGLONG started = GetTickCount64();
+    log_rclone_start(cmd_line, access);
+    BOOL spawned = spawn_hidden(cmd_line, env_block, folder, &out_pipe, &err_pipe, &pi, &job);
+    DWORD spawn_error = spawned ? 0 : GetLastError();
+
+    /* The password must not outlive the CreateProcess call in this process' memory */
+    SecureZeroMemory(env_block, env_chars * sizeof(WCHAR));
+    free(env_block);
+    free(cmd_line);
+    if (!spawned) {
+        describe_spawn_failure(rclone_exe, spawn_error, out_result->error_message, _countof(out_result->error_message));
+        return RCLONE_ERR_SPAWN_FAILED;
+    }
+    CloseHandle(pi.hThread);
+
+    ByteBuf out = {0}, err = {0};
+    result = RCLONE_ERR_OUT_OF_MEMORY;
+    if (bytebuf_append(&out, "", 0) && bytebuf_append(&err, "", 0)) {
+        result = collect_output(pi.hProcess, out_pipe, err_pipe, options, &out, &err);
+    }
+
+    BOOL exited = FALSE;
+    if (result == RCLONE_OK) {
+        DWORD exit_code = 1;
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+        exited = TRUE;
+        out_result->exit_code = exit_code;
+        if (exit_code != 0) {
+            build_error_message(&out, &err, out_result->error_message, _countof(out_result->error_message));
+            result = classify_failure(exit_code, err.data);
+        }
+    } else {
+        terminate_tree(job, pi.hProcess); /* Timeout, cancellation, unexpected output or memory failure */
+    }
+
+    log_rclone_end(result, exited, out_result->exit_code, started, &err);
+    CloseHandle(out_pipe);
+    CloseHandle(err_pipe);
+    CloseHandle(pi.hProcess);
+    if (job) CloseHandle(job); /* Ends whatever rclone left running */
+
+    out_result->output       = out.data;
+    out_result->length       = out.len;
+    out_result->error_output = err.data;
+    out_result->error_length = err.len;
+    return result;
+}
+
+void rclone_free_command_output(RcloneCommandOutput* result) {
+    if (!result) return;
+    free(result->output);
+    free(result->error_output);
+    memset(result, 0, sizeof(RcloneCommandOutput));
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* The commands                                                                               */
+/* ------------------------------------------------------------------------------------------ */
+
+/* Runs an rclone command; on failure copies the reason into out_error_msg and frees the output */
+static RcloneResult run_and_check(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const WCHAR* args,
+    const RcloneExecOptions* options,
+    RcloneCommandOutput* cmd_out,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+) {
+    RcloneResult res = rclone_exec_command(rclone_exe, access, args, options, cmd_out);
+    if (res != RCLONE_OK) {
+        if (out_error_msg && err_capacity > 0) {
+            wcsncpy_s(out_error_msg, err_capacity, cmd_out->error_message, _TRUNCATE);
+        }
+        rclone_free_command_output(cmd_out);
+    }
+    return res;
+}
+
+RcloneResult rclone_read_version(
+    const WCHAR* rclone_exe,
+    const RcloneExecOptions* options,
+    unsigned* out_version,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+) {
+    if (out_error_msg && err_capacity > 0) out_error_msg[0] = L'\0';
+    if (!rclone_exe || !out_version) return RCLONE_ERR_INVALID_ARG;
+    *out_version = 0;
+    RcloneCommandOutput cmd_out;
+    RcloneResult res = run_and_check(rclone_exe, NULL, L"version", options, &cmd_out, out_error_msg, err_capacity);
+    if (res != RCLONE_OK) return res;
+
+    /* "rclone v1.75.1", also "rclone v1.76.0-beta.9001.abcdef" */
+    static const char kPrefix[] = "rclone v";
+    unsigned part[3] = {0, 0, 0};
+    const char* p = strncmp(cmd_out.output, kPrefix, sizeof(kPrefix) - 1) == 0 ? cmd_out.output + sizeof(kPrefix) - 1
+                                                                                : NULL;
+    for (int i = 0; p && i < 3; ++i) {
+        if (*p < '0' || *p > '9') {
+            p = NULL;
+            break;
+        }
+        unsigned long n = 0;
+        while (*p >= '0' && *p <= '9' && n < 100000) n = n * 10 + (unsigned long)(*p++ - '0');
+        part[i] = (unsigned)n;
+        if (i < 2) p = (*p == '.') ? p + 1 : NULL;
+    }
+    if (p && part[0] < 1000 && part[1] < 1000 && part[2] < 1000 &&
+        (*p == '\0' || *p == '\r' || *p == '\n' || *p == '-' || *p == ' ')) {
+        *out_version = RCLONE_VERSION(part[0], part[1], part[2]);
+    } else {
+        res = RCLONE_ERR_JSON_PARSE;
+        if (out_error_msg && err_capacity > 0) {
+            char* nl = strpbrk(cmd_out.output, "\r\n");
+            if (nl) *nl = '\0';
+            utf8_to_wide_trunc(cmd_out.output, out_error_msg, err_capacity);
+        }
+    }
+    rclone_free_command_output(&cmd_out);
+    return res;
+}
+
+/* A growable array of directory entries */
+typedef struct {
+    WIN32_FIND_DATAW* items;
+    size_t count;
+    size_t cap;
+} FindList;
+
+static BOOL find_list_add(FindList* list, const WIN32_FIND_DATAW* fd) {
+    if (list->count >= list->cap) {
+        size_t new_cap = list->cap ? list->cap * 2 : 64;
+        WIN32_FIND_DATAW* p = (WIN32_FIND_DATAW*)realloc(list->items, new_cap * sizeof(WIN32_FIND_DATAW));
+        if (!p) return FALSE;
+        list->items = p;
+        list->cap   = new_cap;
+    }
+    list->items[list->count++] = *fd;
+    return TRUE;
+}
+
+static void set_filetime(FILETIME* ft, uint64_t ticks) {
+    ft->dwLowDateTime  = (DWORD)(ticks & 0xFFFFFFFFULL);
+    ft->dwHighDateTime = (DWORD)(ticks >> 32);
+}
+
+/* One listed item as Total Commander gets it; FALSE when its name does not convert */
+static BOOL item_to_find_data(const ListingItem* item, WIN32_FIND_DATAW* fd) {
+    memset(fd, 0, sizeof(*fd));
+    if (item->name[0] != '\0' &&
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, item->name, -1, fd->cFileName, MAX_PATH) <= 0) {
+        return FALSE;
+    }
+    fd->dwFileAttributes = FILE_ATTRIBUTE_READONLY | (item->is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL);
+    if (!item->is_dir && item->size != LISTING_SIZE_UNKNOWN) {
+        fd->nFileSizeHigh = (DWORD)(item->size >> 32);
+        fd->nFileSizeLow  = (DWORD)(item->size & 0xFFFFFFFFULL);
+    }
+    if (item->mtime != LISTING_TIME_UNKNOWN) {
+        set_filetime(&fd->ftLastWriteTime, item->mtime);
+        fd->ftCreationTime   = fd->ftLastWriteTime;
+        fd->ftLastAccessTime = fd->ftLastWriteTime;
+    } else {
+        FS_SET_TIME_UNKNOWN(fd->ftLastWriteTime);
+    }
+    return TRUE;
+}
+
+static void add_remote(void* ctx, const char* name) {
+    FindList* list = (FindList*)ctx;
+    WIN32_FIND_DATAW fd;
+    memset(&fd, 0, sizeof(fd));
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, fd.cFileName, MAX_PATH) <= 0) return;
+    fd.dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY;
+    FS_SET_TIME_UNKNOWN(fd.ftLastWriteTime);
+    if (!find_list_add(list, &fd)) list->cap = SIZE_MAX; /* Marks the failure for the caller */
+}
+
+RcloneResult rclone_list_remotes(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const RcloneExecOptions* options,
+    WIN32_FIND_DATAW** out_items,
+    size_t* out_count,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+) {
+    if (out_error_msg && err_capacity > 0) out_error_msg[0] = L'\0';
+    if (!rclone_exe || !access || !out_items || !out_count) return RCLONE_ERR_INVALID_ARG;
+    *out_items = NULL;
+    *out_count = 0;
+    RcloneCommandOutput cmd_out;
+    RcloneResult res = run_and_check(rclone_exe, access, L"listremotes --json", options, &cmd_out, out_error_msg,
+                                     err_capacity);
+    if (res != RCLONE_OK) return res;
+    FindList list = {0};
+    if (!listing_parse_remotes(cmd_out.output, cmd_out.length, add_remote, &list)) {
+        res = RCLONE_ERR_JSON_PARSE;
+    } else if (list.cap == SIZE_MAX) {
+        res = RCLONE_ERR_OUT_OF_MEMORY;
+    }
+    rclone_free_command_output(&cmd_out);
+    if (res != RCLONE_OK) {
+        free(list.items);
+        return res;
+    }
+    *out_items = list.items;
+    *out_count = list.count;
+    return RCLONE_OK;
+}
+
+/* The quoted argument "<remote>:<path>" after "--", on the heap; NULL with `*result` set */
+static WCHAR* remote_argument(const WCHAR* remote, const WCHAR* subpath, RcloneResult* result) {
+    WCHAR path[MAX_REMOTE_PATH];
+    if (!rclone_remote_path(remote, subpath, path, _countof(path))) {
+        *result = RCLONE_ERR_INVALID_ARG;
+        return NULL;
+    }
+    WCHAR* quoted = rclone_quote_arg(path);
+    if (!quoted) *result = RCLONE_ERR_OUT_OF_MEMORY;
+    return quoted;
+}
+
+typedef struct {
+    ListingStream stream;
+    FindList list;
+} ListFolderState;
+
+static RcloneResult list_folder_line(const char* line, size_t len, void* ctx) {
+    ListFolderState* st = (ListFolderState*)ctx;
+    ListingItem item;
+    ListingStatus s = listing_stream_line(&st->stream, line, len, &item);
+    if (s == LISTING_BAD_JSON) return RCLONE_ERR_JSON_PARSE;
+    if (s == LISTING_SKIP) return RCLONE_OK;
+    WIN32_FIND_DATAW fd;
+    if (!item_to_find_data(&item, &fd)) return RCLONE_OK;
+    if (st->list.count >= RCLONE_MAX_FOLDER_ENTRIES) return RCLONE_ERR_TOO_MANY;
+    return find_list_add(&st->list, &fd) ? RCLONE_OK : RCLONE_ERR_OUT_OF_MEMORY;
+}
+
+RcloneResult rclone_list_folder(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const WCHAR* remote,
+    const WCHAR* subpath,
+    const RcloneExecOptions* options,
+    WIN32_FIND_DATAW** out_items,
+    size_t* out_count,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+) {
+    if (out_error_msg && err_capacity > 0) out_error_msg[0] = L'\0';
+    if (!rclone_exe || !access || !out_items || !out_count) return RCLONE_ERR_INVALID_ARG;
+    *out_items = NULL;
+    *out_count = 0;
+    RcloneResult res = RCLONE_OK;
+    WCHAR* target = remote_argument(remote, subpath, &res);
+    if (!target) return res;
+    WCHAR args[MAX_REMOTE_PATH * 2 + 64];
+    _snwprintf_s(args, _countof(args), _TRUNCATE, L"lsjson --no-mimetype -- %ls", target);
+    free(target);
+
+    ListFolderState st;
+    memset(&st, 0, sizeof(st));
+    listing_stream_init(&st.stream);
+    RcloneExecOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    if (options) opts = *options;
+    opts.line_proc = list_folder_line;
+    opts.line_ctx  = &st;
+    RcloneCommandOutput cmd_out;
+    res = run_and_check(rclone_exe, access, args, &opts, &cmd_out, out_error_msg, err_capacity);
+    if (res == RCLONE_OK) {
+        rclone_free_command_output(&cmd_out);
+        if (!listing_stream_complete(&st.stream)) res = RCLONE_ERR_JSON_PARSE;
+    }
+    if (res == RCLONE_ERR_TOO_MANY && out_error_msg && err_capacity > 0) {
+        _snwprintf_s(out_error_msg, err_capacity, _TRUNCATE,
+                     L"The folder has more than %u entries, more than the plugin lists.",
+                     (unsigned)RCLONE_MAX_FOLDER_ENTRIES);
+    }
+    if (res != RCLONE_OK) {
+        free(st.list.items);
+        return res;
+    }
+    *out_items = st.list.items;
+    *out_count = st.list.count;
+    return RCLONE_OK;
+}
+
+RcloneResult rclone_stat(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const WCHAR* remote,
+    const WCHAR* subpath,
+    const RcloneExecOptions* options,
+    WIN32_FIND_DATAW* out_item,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+) {
+    if (out_error_msg && err_capacity > 0) out_error_msg[0] = L'\0';
+    if (!rclone_exe || !access || !out_item) return RCLONE_ERR_INVALID_ARG;
+    memset(out_item, 0, sizeof(*out_item));
+    RcloneResult res = RCLONE_OK;
+    WCHAR* target = remote_argument(remote, subpath, &res);
+    if (!target) return res;
+    WCHAR args[MAX_REMOTE_PATH * 2 + 64];
+    _snwprintf_s(args, _countof(args), _TRUNCATE, L"lsjson --stat --no-mimetype -- %ls", target);
+    free(target);
+
+    RcloneCommandOutput cmd_out;
+    res = run_and_check(rclone_exe, access, args, options, &cmd_out, out_error_msg, err_capacity);
+    if (res != RCLONE_OK) return res;
+    ListingItem item;
+    ListingStatus s = listing_parse_item(cmd_out.output, cmd_out.length, &item);
+    rclone_free_command_output(&cmd_out);
+    if (s == LISTING_SKIP) {
+        /* The remote's root has an empty name, which a listing never has: a folder */
+        memset(&item, 0, sizeof(item));
+        item.is_dir = 1;
+        item.size   = LISTING_SIZE_UNKNOWN;
+    } else if (s != LISTING_OK) {
+        return RCLONE_ERR_JSON_PARSE;
+    }
+    return item_to_find_data(&item, out_item) ? RCLONE_OK : RCLONE_ERR_JSON_PARSE;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Copying a file                                                                             */
+/* ------------------------------------------------------------------------------------------ */
+
+#define COPY_CHUNK_BYTES (64u * 1024u)
+
+/* State of one streaming copy: data goes to a temporary file that replaces the target on success */
+typedef struct {
+    const WCHAR* final_path;
+    WCHAR* part_path;        /* Heap: <target dir>\~rc<thread id>[-<n>].tmp (short, to stay below MAX_PATH) */
+    BOOL overwrite;
+    HANDLE hLocal;           /* Handle of the temporary file (INVALID_HANDLE_VALUE until the first byte) */
+    BOOL part_created;       /* TRUE while the temporary file exists on disk and must be cleaned up */
+    ULONGLONG written;       /* Cumulative payload bytes written */
+    ULONGLONG last_poll;     /* Tick of the last progress/cancel callback */
+    ULONGLONG last_activity; /* Tick of the last byte received from rclone (inactivity timeout) */
+    BOOL first_reported;     /* TRUE once the first payload chunk was reported to the progress callback */
+    RcloneCopyProgressProc progress_proc;
+    void* progress_ctx;
+    char* chunk;
+} CopyState;
+
+static BOOL is_unknown_time(const FILETIME* ft) {
+    return ft->dwHighDateTime == 0xFFFFFFFF && ft->dwLowDateTime == 0xFFFFFFFE;
+}
+
+#define PARTIAL_NAME_CHARS 32 /* "~rc" + thread id + "-" + attempt + ".tmp" + NUL, rounded up */
+#define PARTIAL_ATTEMPTS   100
+
+/* Length of the directory part of path, including its trailing separator */
+static size_t dir_part_length(const WCHAR* path) {
+    size_t dir_len = 0;
+    for (size_t i = 0; path[i] != L'\0'; ++i) {
+        if (path[i] == L'\\' || path[i] == L'/') dir_len = i + 1;
+    }
+    return dir_len;
+}
+
+/* Writes the name of temporary file `attempt` ("~rc<tid>.tmp", then "~rc<tid>-<n>.tmp") into part */
+static void set_partial_name(WCHAR* part, size_t dir_len, unsigned attempt) {
+    if (attempt == 0) {
+        swprintf_s(part + dir_len, PARTIAL_NAME_CHARS, L"~rc%lx.tmp", GetCurrentThreadId());
+    } else {
+        swprintf_s(part + dir_len, PARTIAL_NAME_CHARS, L"~rc%lx-%x.tmp", GetCurrentThreadId(), attempt);
+    }
+}
+
+/* Builds "<dir of final_path>\~rc<tid>.tmp" on the heap. Returns NULL on failure. */
+static WCHAR* make_partial_path(const WCHAR* final_path) {
+    size_t dir_len = dir_part_length(final_path);
+    WCHAR* part    = (WCHAR*)malloc((dir_len + PARTIAL_NAME_CHARS) * sizeof(WCHAR));
+    if (!part) return NULL;
+    wmemcpy(part, final_path, dir_len);
+    set_partial_name(part, dir_len, 0);
+    return part;
+}
+
+/*
+ * Returns the open temporary file, creating it on first use. INVALID_HANDLE_VALUE on failure.
+ * CREATE_NEW never truncates or follows anything already there (a user's file of that name, or a
+ * link planted in a shared target folder); the next name is tried instead.
+ */
+static HANDLE copy_get_partial(CopyState* st) {
+    if (st->hLocal != INVALID_HANDLE_VALUE) return st->hLocal;
+    size_t dir_len = dir_part_length(st->final_path);
+    HANDLE h       = INVALID_HANDLE_VALUE;
+    for (unsigned attempt = 0; attempt < PARTIAL_ATTEMPTS; ++attempt) {
+        set_partial_name(st->part_path, dir_len, attempt);
+        h = CreateFileW(st->part_path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL,
+                        NULL);
+        if (h != INVALID_HANDLE_VALUE) break;
+        DWORD err = GetLastError();
+        if (err != ERROR_FILE_EXISTS && err != ERROR_ALREADY_EXISTS) break;
+    }
+    if (h == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+    st->hLocal       = h;
+    st->part_created = TRUE;
+    return h;
+}
+
+/*
+ * Moves every byte available on rclone's stdout into the temporary file (opened lazily on the first
+ * byte). The progress callback runs at most every CANCEL_POLL_MS so multi-GB transfers do not flood
+ * Total Commander with UI updates.
+ */
+static RcloneResult copy_drain_stdout(HANDLE out_pipe, CopyState* st, BOOL* out_eof) {
+    while (!*out_eof) {
+        DWORD avail = 0, got = 0;
+        if (!PeekNamedPipe(out_pipe, NULL, 0, NULL, &avail, NULL)) {
+            *out_eof = TRUE;
+            break;
+        }
+        if (avail == 0) break;
+        if (!ReadFile(out_pipe, st->chunk, avail < COPY_CHUNK_BYTES ? avail : COPY_CHUNK_BYTES, &got, NULL) ||
+            got == 0) {
+            *out_eof = TRUE;
+            break;
+        }
+        ULONGLONG now     = GetTickCount64();
+        st->last_activity = now;
+        HANDLE hf = copy_get_partial(st);
+        if (hf == INVALID_HANDLE_VALUE) return RCLONE_ERR_LOCAL_WRITE;
+        DWORD written = 0;
+        if (!WriteFile(hf, st->chunk, got, &written, NULL) || written != got) return RCLONE_ERR_LOCAL_WRITE;
+        st->written += written;
+        if (st->progress_proc && (!st->first_reported || now - st->last_poll >= CANCEL_POLL_MS)) {
+            st->first_reported = TRUE;
+            st->last_poll      = now;
+            if (st->progress_proc(st->written, st->progress_ctx)) return RCLONE_ERR_CANCELLED;
+        }
+    }
+    return RCLONE_OK;
+}
+
+/* Finalizes a successful transfer: applies the mtime and moves the temporary file over the target */
+static RcloneResult copy_commit(CopyState* st, const FILETIME* mtime) {
+    HANDLE hf = copy_get_partial(st); /* Zero-byte file: nothing was streamed, create it now */
+    if (hf == INVALID_HANDLE_VALUE) return RCLONE_ERR_LOCAL_WRITE;
+    if (mtime != NULL && !is_unknown_time(mtime)) SetFileTime(hf, NULL, NULL, mtime);
+    CloseHandle(hf);
+    st->hLocal = INVALID_HANDLE_VALUE;
+
+    DWORD flags          = 0;
+    DWORD read_only_attr = 0; /* Attributes of a read-only target, restored if it cannot be replaced */
+    if (st->overwrite) {
+        DWORD attr = GetFileAttributesW(st->final_path);
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY) != 0 &&
+            (attr & FILE_ATTRIBUTE_DIRECTORY) == 0 && SetFileAttributesW(st->final_path, attr & ~FILE_ATTRIBUTE_READONLY)) {
+            read_only_attr = attr;
+        }
+        flags = MOVEFILE_REPLACE_EXISTING;
+    }
+    if (!MoveFileExW(st->part_path, st->final_path, flags)) {
+        if (read_only_attr != 0) SetFileAttributesW(st->final_path, read_only_attr);
+        return RCLONE_ERR_LOCAL_WRITE;
+    }
+    st->part_created = FALSE;
+    return RCLONE_OK;
+}
+
+RcloneResult rclone_copy_file(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const WCHAR* remote,
+    const WCHAR* subpath,
+    const WCHAR* local_dest_path,
+    BOOL overwrite,
+    BOOL expect_data,
+    const FILETIME* mtime,
+    DWORD timeout_ms,
+    RcloneCopyProgressProc progress_proc,
+    void* progress_ctx,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+) {
+    if (out_error_msg && err_capacity > 0) out_error_msg[0] = L'\0';
+    if (!rclone_exe || !access || !subpath || !local_dest_path || local_dest_path[0] == L'\0') {
+        return RCLONE_ERR_INVALID_ARG;
+    }
+    const WCHAR* sp = subpath;
+    while (*sp == L'\\') sp++;
+    if (*sp == L'\0') return RCLONE_ERR_INVALID_ARG; /* The remote's root is no file */
+    if (!exe_startable(rclone_exe, out_error_msg, err_capacity)) return RCLONE_ERR_SPAWN_FAILED;
+    WCHAR folder[CONFIG_MAX_PATH];
+    if (!exe_folder(rclone_exe, folder, _countof(folder))) return RCLONE_ERR_INVALID_ARG;
+
+    /* Fail fast, before rclone is started, when the target cannot be replaced */
+    DWORD existing = GetFileAttributesW(local_dest_path);
+    if (existing != INVALID_FILE_ATTRIBUTES && ((existing & FILE_ATTRIBUTE_DIRECTORY) != 0 || !overwrite)) {
+        return RCLONE_ERR_LOCAL_WRITE;
+    }
+
+    RcloneResult result = RCLONE_OK;
+    WCHAR* target = remote_argument(remote, subpath, &result);
+    if (!target) return result;
+    WCHAR args[MAX_REMOTE_PATH * 2 + 32];
+    _snwprintf_s(args, _countof(args), _TRUNCATE, L"cat -- %ls", target);
+    free(target);
+    WCHAR* cmd_line = build_command_line(rclone_exe, access, args, &result);
+    if (!cmd_line) return result;
+
+    CopyState st;
+    memset(&st, 0, sizeof(st));
+    st.final_path    = local_dest_path;
+    st.overwrite     = overwrite;
+    st.hLocal        = INVALID_HANDLE_VALUE;
+    st.progress_proc = progress_proc;
+    st.progress_ctx  = progress_ctx;
+    st.part_path     = make_partial_path(local_dest_path);
+    st.chunk         = (char*)malloc(COPY_CHUNK_BYTES);
+
+    size_t env_chars = 0;
+    WCHAR* env_block = (st.part_path && st.chunk) ? build_child_environment(access, &env_chars) : NULL;
+    if (!env_block) {
+        free(cmd_line);
+        free(st.part_path);
+        free(st.chunk);
+        return RCLONE_ERR_OUT_OF_MEMORY;
+    }
+
+    HANDLE out_pipe = NULL, err_pipe = NULL, job = NULL;
+    PROCESS_INFORMATION pi;
+    ULONGLONG started = GetTickCount64();
+    log_rclone_start(cmd_line, access);
+    BOOL spawned = spawn_hidden(cmd_line, env_block, folder, &out_pipe, &err_pipe, &pi, &job);
+    DWORD spawn_error = spawned ? 0 : GetLastError();
+    SecureZeroMemory(env_block, env_chars * sizeof(WCHAR));
+    free(env_block);
+    free(cmd_line);
+    if (!spawned) {
+        describe_spawn_failure(rclone_exe, spawn_error, out_error_msg, err_capacity);
+        free(st.part_path);
+        free(st.chunk);
+        return RCLONE_ERR_SPAWN_FAILED;
+    }
+    CloseHandle(pi.hThread);
+
+    ByteBuf err  = {0};
+    BOOL out_eof = FALSE;
+    BOOL err_eof = FALSE;
+    result       = RCLONE_ERR_OUT_OF_MEMORY;
+
+    if (bytebuf_append(&err, "", 0)) {
+        ULONGLONG start  = GetTickCount64();
+        st.last_poll     = start;
+        st.last_activity = start;
+        result           = RCLONE_OK;
+
+        for (;;) {
+            ULONGLONG before_out = st.written;
+            size_t err_got       = 0; /* Also the stderr bytes beyond STDERR_KEEP_BYTES: activity too */
+
+            result = copy_drain_stdout(out_pipe, &st, &out_eof);
+            if (result != RCLONE_OK) break;
+            if (!drain_pipe(err_pipe, &err, &err_eof, STDERR_KEEP_BYTES, &err_got)) {
+                result = RCLONE_ERR_OUT_OF_MEMORY;
+                break;
+            }
+
+            if (st.written != before_out || err_got != 0) {
+                st.last_activity = GetTickCount64();
+            } else if (WaitForSingleObject(pi.hProcess, 20) == WAIT_OBJECT_0) {
+                result = copy_drain_stdout(out_pipe, &st, &out_eof);
+                if (result == RCLONE_OK && !drain_pipe(err_pipe, &err, &err_eof, STDERR_KEEP_BYTES, &err_got)) {
+                    result = RCLONE_ERR_OUT_OF_MEMORY;
+                }
+                break;
+            }
+
+            ULONGLONG now = GetTickCount64();
+            /* Inactivity timeout: a slow but progressing multi-GB transfer is never aborted */
+            if (timeout_ms != 0 && now - st.last_activity >= timeout_ms) {
+                result = RCLONE_ERR_TIMEOUT;
+                break;
+            }
+            if (progress_proc && now - st.last_poll >= CANCEL_POLL_MS) {
+                st.last_poll = now;
+                if (progress_proc(st.written, progress_ctx)) {
+                    result = RCLONE_ERR_CANCELLED;
+                    break;
+                }
+            }
+        }
+    }
+
+    BOOL exited     = FALSE;
+    DWORD exit_code = 1;
+    if (result == RCLONE_OK) {
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+        exited = TRUE;
+        if (exit_code != 0) {
+            if (out_error_msg && err_capacity > 0) {
+                ByteBuf empty_out = {0};
+                build_error_message(&empty_out, &err, out_error_msg, err_capacity);
+            }
+            result = classify_failure(exit_code, err.data);
+        } else if (expect_data && st.written == 0) {
+            if (out_error_msg && err_capacity > 0) {
+                _snwprintf_s(out_error_msg, err_capacity, _TRUNCATE,
+                             L"rclone sent no data for %ls:%ls, listed as not empty: it is no longer there", remote,
+                             sp);
+            }
+            result = RCLONE_ERR_PATH_NOT_FOUND;
+        } else {
+            result = copy_commit(&st, mtime);
+        }
+    } else {
+        terminate_tree(job, pi.hProcess);
+    }
+
+    /* Any failure: discard the partial data. A pre-existing target file stays untouched. */
+    if (st.hLocal != INVALID_HANDLE_VALUE) CloseHandle(st.hLocal);
+    if (st.part_created) DeleteFileW(st.part_path);
+
+    log_rclone_end(result, exited, exit_code, started, &err);
+    free(st.part_path);
+    free(st.chunk);
+    free(err.data);
+    CloseHandle(out_pipe);
+    CloseHandle(err_pipe);
+    CloseHandle(pi.hProcess);
+    if (job) CloseHandle(job); /* Ends whatever rclone left running */
+    return result;
+}

@@ -1,0 +1,221 @@
+#pragma once
+#include <windows.h>
+#include <stddef.h>
+
+/*
+ * Runs rclone.exe for the plugin: the only code that starts it. Every command is one of a fixed
+ * set that reads and never writes a remote (rclone_read_version, rclone_list_remotes,
+ * rclone_list_folder, rclone_stat, rclone_copy_file); no function takes rclone arguments from its
+ * caller, so nothing in the plugin can make rclone change a remote.
+ */
+
+typedef enum {
+    RCLONE_OK = 0,
+    RCLONE_ERR_INVALID_ARG,       /* NULL or malformed input (an unusable remote name or path) */
+    RCLONE_ERR_SPAWN_FAILED,      /* rclone.exe could not be started */
+    RCLONE_ERR_OUT_OF_MEMORY,     /* Heap allocation failed */
+    RCLONE_ERR_PASSWORD_NEEDED,   /* The configuration is encrypted and rclone got no password */
+    RCLONE_ERR_WRONG_PASSWORD,    /* rclone could not decrypt the configuration with the password */
+    RCLONE_ERR_PATH_NOT_FOUND,    /* No such remote, folder or file (exit codes 3 and 4) */
+    RCLONE_ERR_NOT_A_FILE,        /* rclone_copy_file: the path is a folder */
+    RCLONE_ERR_CLI_FAILED,        /* Any other failure of rclone */
+    RCLONE_ERR_JSON_PARSE,        /* Output that is not what rclone prints */
+    RCLONE_ERR_TOO_MANY,          /* A folder with more entries than RCLONE_MAX_FOLDER_ENTRIES */
+    RCLONE_ERR_LOCAL_WRITE,       /* The local destination file could not be created or written */
+    RCLONE_ERR_TIMEOUT,           /* RcloneExecOptions.timeout_ms elapsed */
+    RCLONE_ERR_CANCELLED          /* The cancellation callback asked to stop */
+} RcloneResult;
+
+/*
+ * The oldest rclone the plugin works with. `listremotes --json` and the JSON log everywhere came with
+ * 1.68.0, but the plugin is tested with the version CI pins (PINNED_RCLONE_VERSION), and the user
+ * chose to require exactly that rather than promise versions nobody ran it with.
+ */
+#define RCLONE_VERSION(major, minor, patch) ((major) * 1000000u + (minor) * 1000u + (patch))
+#define RCLONE_MIN_VERSION      RCLONE_VERSION(1, 75, 1)
+#define RCLONE_MIN_VERSION_TEXT L"1.75.1"
+
+/* At most this many entries of one folder are listed (a WIN32_FIND_DATAW is about 600 bytes) */
+#define RCLONE_MAX_FOLDER_ENTRIES (sizeof(void*) == 4 ? 200000u : 1000000u)
+
+/*
+ * The rclone configuration a command uses, and its password. `config_path` NULL or empty: rclone's
+ * own default file. The password goes into rclone's environment, never on its command line:
+ * `password` (typed in) as RCLONE_CONFIG_PASS, `password_command`
+ * (a command line as rclone splits it) as RCLONE_PASSWORD_COMMAND. Every RCLONE_* variable Total
+ * Commander was started with is left out: rclone reads each RCLONE_<FLAG> as its --<flag> option
+ * and RCLONE_CONFIG_<REMOTE>_<KEY> as a remote, and the plugin uses only the configuration file.
+ */
+typedef struct {
+    const WCHAR* config_path;
+    const WCHAR* password;
+    const WCHAR* password_command;
+} RcloneAccess;
+
+/* Polled about every 100 ms while rclone runs; TRUE stops it (RCLONE_ERR_CANCELLED) */
+typedef BOOL (*RcloneCancelProc)(void* user_data);
+
+/* rclone_copy_file: the bytes written so far; TRUE stops the copy (RCLONE_ERR_CANCELLED) */
+typedef BOOL (*RcloneCopyProgressProc)(ULONGLONG bytes_written, void* user_data);
+
+/*
+ * Optional consumer of the child's stdout, called with each complete line (without its line
+ * break, not NUL-terminated) as soon as it arrives, and with the last line once the child has
+ * exited. Anything but RCLONE_OK stops the child and becomes the command's result.
+ */
+typedef RcloneResult (*RcloneLineProc)(const char* line, size_t len, void* user_data);
+
+typedef struct {
+    DWORD timeout_ms;             /* Maximum run time in milliseconds (0 = unlimited) */
+    RcloneCancelProc cancel_proc; /* Optional cancellation poll callback */
+    void* cancel_ctx;
+    RcloneLineProc line_proc;     /* Optional: stdout goes here line by line and is not kept */
+    void* line_ctx;
+} RcloneExecOptions;
+
+/* The streams and exit status of one rclone run; stderr carries rclone's JSON log (--use-json-log) */
+typedef struct {
+    char* output;             /* Heap, NUL-terminated stdout (never NULL after a run) */
+    size_t length;
+    char* error_output;       /* Heap, NUL-terminated stderr */
+    size_t error_length;
+    DWORD exit_code;
+    WCHAR error_message[512]; /* Why it failed, for the user (always terminated) */
+} RcloneCommandOutput;
+
+/*
+ * Quotes one command-line argument following the CommandLineToArgvW rules (embedded quotes and
+ * backslashes preceding quotes are escaped). Returns a heap string to release with free().
+ */
+WCHAR* rclone_quote_arg(const WCHAR* arg);
+
+/*
+ * Describes characters in a password that are easy to enter by mistake and impossible to see in a
+ * password field: a leading or trailing space, tab, line break or invisible character, and line
+ * breaks, tabs, control, non-breaking, unusual space or zero-width characters anywhere inside
+ * (ordinary inner spaces are normal in passphrases and not reported). Writes a phrase such as
+ * "ends with a space; contains a tab" to `out` and returns TRUE, or returns FALSE (empty `out`)
+ * when there is nothing to report. The text never contains the password's own characters.
+ */
+BOOL rclone_describe_password(const WCHAR* password, WCHAR* out, size_t cap);
+
+/*
+ * The rclone path of `subpath` on `remote`: "<remote>:" and the components of `subpath` (L"" or
+ * "\a\b", as Total Commander writes paths) joined with '/'. FALSE when the remote name is not one
+ * the plugin passes to rclone (listing_remote_name_valid) or a component is not a usable name
+ * (listing_name_usable), so neither an on-the-fly remote nor ".." ever reaches rclone.
+ */
+BOOL rclone_remote_path(const WCHAR* remote, const WCHAR* subpath, WCHAR* out, size_t cap);
+
+/*
+ * Runs `rclone_exe <global options> args` hidden, stdin NUL, with `access` (NULL: no configuration
+ * at all, for `version`). The global options are always "--config <file>" (when set),
+ * "--ask-password=false" and "--use-json-log". `rclone_exe` must be an absolute path of a Windows
+ * program; `args` must already be quoted. Release `out_result` with rclone_free_command_output().
+ */
+RcloneResult rclone_exec_command(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const WCHAR* args,
+    const RcloneExecOptions* options,
+    RcloneCommandOutput* out_result
+);
+
+void rclone_free_command_output(RcloneCommandOutput* result);
+
+/*
+ * Runs `rclone version` and stores the version of its first line ("rclone v1.75.1", a suffix such
+ * as "-beta..." ignored) as RCLONE_VERSION() in *out_version. RCLONE_ERR_JSON_PARSE, with the first
+ * line in `out_error_msg`, when the output does not start like that.
+ */
+RcloneResult rclone_read_version(
+    const WCHAR* rclone_exe,
+    const RcloneExecOptions* options,
+    unsigned* out_version,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+);
+
+/*
+ * Runs `rclone listremotes --json` and returns the remotes of the configuration file as listed
+ * folders (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY, no date), in rclone's order. Release
+ * `*out_items` with free().
+ */
+RcloneResult rclone_list_remotes(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const RcloneExecOptions* options,
+    WIN32_FIND_DATAW** out_items,
+    size_t* out_count,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+);
+
+/*
+ * Runs `rclone lsjson -- <remote>:<subpath>` (rclone_remote_path) and returns its entries, read line
+ * by line as rclone prints them (ListingStream). Folders get FILE_ATTRIBUTE_DIRECTORY, every entry
+ * FILE_ATTRIBUTE_READONLY; an unknown size is 0, an unknown time Total Commander's "no date"
+ * marker. Entries whose name cannot be a path component are left out. Release `*out_items` with
+ * free(). Note that rclone lists a file given as `subpath` as a folder holding only itself.
+ */
+RcloneResult rclone_list_folder(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const WCHAR* remote,
+    const WCHAR* subpath,
+    const RcloneExecOptions* options,
+    WIN32_FIND_DATAW** out_items,
+    size_t* out_count,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+);
+
+/*
+ * Runs `rclone lsjson --stat -- <remote>:<subpath>`: what `subpath` is. `out_item->cFileName` is
+ * the name rclone reports (empty for the remote's root).
+ */
+RcloneResult rclone_stat(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const WCHAR* remote,
+    const WCHAR* subpath,
+    const RcloneExecOptions* options,
+    WIN32_FIND_DATAW* out_item,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+);
+
+/*
+ * Copies the file `subpath` of `remote` (`rclone cat -- <remote>:<subpath>`) to `local_dest_path`,
+ * streaming rclone's stdout in 64 KB chunks. `rclone cat` writes every file below a folder, so the
+ * caller must know that `subpath` is a file.
+ *
+ * - Data goes to a temporary file (`<target dir>\~rc<thread id>.tmp`, CREATE_NEW) that replaces
+ *   `local_dest_path` only after rclone exited with code 0. On any failure or cancellation the
+ *   temporary file is deleted and a pre-existing `local_dest_path` is left untouched.
+ * - The temporary file is created only once rclone emits its first byte (or exits with code 0 for
+ *   a 0-byte file), so a refused password or a missing path never touches the local disk.
+ * - If `overwrite` is FALSE and `local_dest_path` exists (or is a directory), returns
+ *   RCLONE_ERR_LOCAL_WRITE before rclone is started.
+ * - If `mtime` is non-NULL and not the "unknown time" marker, it is applied to the new file.
+ * - `expect_data`: the file was listed with a size above 0. rclone exits 0 without a byte when the
+ *   object is gone on a bucket remote (cat of a path that is no object lists it as an empty
+ *   folder), so then the result is RCLONE_ERR_PATH_NOT_FOUND and the target stays untouched.
+ * - `timeout_ms` is an INACTIVITY timeout (no byte on stdout/stderr for that long; 0 = unlimited).
+ * - `progress_proc` is invoked at most every ~100 ms with the cumulative byte count.
+ */
+RcloneResult rclone_copy_file(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const WCHAR* remote,
+    const WCHAR* subpath,
+    const WCHAR* local_dest_path,
+    BOOL overwrite,
+    BOOL expect_data,
+    const FILETIME* mtime,
+    DWORD timeout_ms,
+    RcloneCopyProgressProc progress_proc,
+    void* progress_ctx,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+);
