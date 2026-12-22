@@ -222,13 +222,12 @@ static void text_str(Text* t, const char* s) {
 }
 
 /*
- * A value written by whoever stored the object, made safe to show: control characters and the
- * characters that reorder text on screen (bidirectional overrides and isolates) become '?', and
- * it is cut after LISTING_DETAIL_VALUE_BYTES bytes at a character's start
+ * A value written by whoever stored the object, made safe to show: characters that can hide or
+ * fake text (hides_text) and bytes that are not UTF-8 become '?', and it is cut after
+ * LISTING_DETAIL_VALUE_BYTES bytes at a character's start
  */
 #define LISTING_DETAIL_VALUE_BYTES 1024
 
-/* TRUE for a control character or one that changes the order text is shown in (`n` bytes of UTF-8) */
 /*
  * TRUE for a character that can hide or fake text in the details: controls, line and paragraph
  * separators, bidi marks, embeddings, overrides and isolates, zero-width and other invisible

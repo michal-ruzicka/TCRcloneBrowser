@@ -157,8 +157,8 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
 - **Properties dialog** (`IDD_AS_OF`, `show_as_of`): details of a file from
   `lsjson --stat --metadata` (`--hash` only for `type_stores_hashes`: local
   and sftp compute hashes by reading the file), formatted and sanitized by
-  `listing_format_details` (portable, fuzzed: controls and bidi marks become
-  `?`, values cut at 1 KB). `Size`/`Space` run `rclone size`/`about` on a
+  `listing_format_details` (portable, fuzzed: controls, bidi and invisible
+  characters become `?`, values cut at 1 KB). `Size`/`Space` run `rclone size`/`about` on a
   worker thread (`PropsJob`) that never prompts for a password
   (`run_with_password_ex`, may_prompt FALSE: TC's RequestProc belongs to its
   thread); the dialog joins it before returning without pumping messages, so
@@ -283,7 +283,7 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   without a cast (C4090), and before committing run clang with `-Wshadow
   -Wshorten-64-to-32 -Wimplicit-int-conversion -Wconditional-uninitialized
   -Wframe-larger-than=16000` (no `-O`: with `-O1` inlining puts
-  `FsExecuteFileW` above it, as it was before) over every file, tests
+  `FsExecuteFileW` above it) over every file, tests
   included (`/analyze` covers them). `/analyze` does not look into callees: a NULL test hidden in
   a helper function is not seen (C6387, hence the `has_text` macro), and a
   freed pointer passed to a function that refills it still counts as freed

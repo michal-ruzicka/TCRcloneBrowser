@@ -30,8 +30,8 @@ typedef enum {
 
 /*
  * The oldest rclone the plugin works with. `listremotes --json` and the JSON log everywhere came with
- * 1.68.0, but the plugin is tested with the version CI pins (PINNED_RCLONE_VERSION), and the user
- * chose to require exactly that rather than promise versions nobody ran it with.
+ * 1.68.0, but the plugin is tested with the version CI pins (PINNED_RCLONE_VERSION), and the
+ * maintainer chose to require exactly that rather than promise versions nobody ran it with.
  */
 #define RCLONE_VERSION(major, minor, patch) ((major) * 1000000u + (minor) * 1000u + (patch))
 #define RCLONE_MIN_VERSION      RCLONE_VERSION(1, 75, 1)

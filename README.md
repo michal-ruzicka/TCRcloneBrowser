@@ -183,9 +183,9 @@ top, the details:
   `b2`, `azureblob`, `swift`, `drive`, `onedrive`, `dropbox`, `box`,
   `pcloud`): elsewhere rclone would read the whole file to compute one. In
   a folder as of a time, or on a version, it is the file as it was then.
-  Metadata is whatever whoever stored the file wrote: control characters
-  and characters that reverse the order text is shown in appear as `?`, and
-  each value is cut after 1 KB.
+  Metadata is whatever whoever stored the file wrote: control characters,
+  invisible ones and those that change the order text is shown in appear as
+  `?`, and each value is cut after 1 KB.
 - **of a folder**: its path; **`Size`** counts the files below it and their
   size (`rclone size`, which lists every folder below it: on a large bucket
   that takes long). **`Space`**, on a folder or file, reads the space of the
@@ -236,6 +236,11 @@ then local time by Windows' rules.
   folders with (`WM_COPYDATA` with the `CD` command), as TCResticBrowser
   does; should a version of Total Commander not react to it, use
   `Copy to clipboard`.
+
+`rclone backend versioning` *sets* a bucket's versioning when given one
+more argument. The plugin builds this command line from fixed text and the
+bucket's name, quoted as one argument after `--`, and nothing else; the
+tests check that no argument ever follows it.
 
 #### The Versions of a File
 
@@ -305,11 +310,6 @@ stored).
 - One `rclone lsjson --s3-versions` of the folder (two on S3, for the
   deletion markers), kept like any listing. Only where `File versions` is
   offered: remotes of type `s3` and `b2` that `VersionAt` offers.
-
-`rclone backend versioning` *sets* a bucket's versioning when given one
-more argument. The plugin builds this command line from fixed text and the
-bucket's name, quoted as one argument after `--`, and nothing else; the
-tests check that no argument ever follows it.
 
 ### Encrypted Configuration Files
 
@@ -489,8 +489,8 @@ The sample file explains every setting in detail.
   `listremotes`, `lsjson` (with `--stat`, `--metadata`, `--hash`, and the
   S3/B2 options that list versions or show a time), `cat`, `size`, `about`
   and `backend versioning` with nothing after the bucket. Each command line
-  is built from fixed text in one place (`rclone_cli.c`); nothing in the
-  settings is passed to rclone as an option.
+  is built from fixed text in one place (`rclone_cli.c`); the settings
+  only switch a fixed list of options and never add one of their own.
 - rclone runs hidden, in a job object that ends it and everything it started
   when the plugin stops it, with only its pipes inherited, in its own folder
   rather than in Total Commander's current one.

@@ -9,7 +9,7 @@ welcome via the project's
 [issue tracker](https://github.com/michal-ruzicka/TCRcloneBrowser/issues) and
 [pull requests](https://github.com/michal-ruzicka/TCRcloneBrowser/pulls).
 
-The technical specification - design decisions, the user's requirements, the
+The technical specification - design decisions, the maintainer's requirements, the
 virtual path model, process handling, password handling and hardening rules -
 is [CLAUDE.md](CLAUDE.md). It doubles as the instructions for the coding
 agents used on this project; keep it up to date with every change.

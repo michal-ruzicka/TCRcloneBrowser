@@ -125,7 +125,7 @@ size_t listing_format_bytes(uint64_t bytes, char* out, size_t cap);
  * The details of `rclone lsjson --stat -M [--hash]` output (one JSON object) as lines of UTF-8
  * text ("Name: ...\n", "Size: ...\n", "Metadata:\n  <key>: <value>\n"...), into `out` (`cap`
  * bytes, cut at a line's end with "(more left out)" when too small). What the remote stores
- * (names, metadata) is shown with control and text-reordering characters as '?' and each value cut
+ * (names, metadata) is shown with control, bidi and invisible characters as '?' and each value cut
  * after 1 KB. Returns 0 when the output is not such an object.
  */
 int listing_format_details(const char* json, size_t len, char* out, size_t cap);

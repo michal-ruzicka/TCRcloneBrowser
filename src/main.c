@@ -655,13 +655,13 @@ static BOOL listing_cache_take(const WCHAR* folder, const WCHAR* config_path, WI
  * callbacks DLL unload waits for: such lines go through a thread-pool worker (conn_log deferred).
  */
 
-/* Announces the connection unless ConnectionLog is off or it already is announced */
 /*
  * Set on the properties dialog's worker thread (props_job_thread): Total Commander's UI thread waits
  * for it without pumping messages, so it never calls LogProc itself (conn_log defers its lines).
  */
 static _Thread_local BOOL t_BackgroundThread = FALSE;
 
+/* Announces the connection unless ConnectionLog is off or it already is announced */
 static void connection_announce(void) {
     if (t_BackgroundThread) return;
     if (!InterlockedCompareExchange(&g_ConnectionLogOn, 0, 0) || !g_LogProc) return;
