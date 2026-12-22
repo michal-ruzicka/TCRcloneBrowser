@@ -656,7 +656,14 @@ static BOOL listing_cache_take(const WCHAR* folder, const WCHAR* config_path, WI
  */
 
 /* Announces the connection unless ConnectionLog is off or it already is announced */
+/*
+ * Set on the properties dialog's worker thread (props_job_thread): Total Commander's UI thread waits
+ * for it without pumping messages, so it never calls LogProc itself (conn_log defers its lines).
+ */
+static _Thread_local BOOL t_BackgroundThread = FALSE;
+
 static void connection_announce(void) {
+    if (t_BackgroundThread) return;
     if (!InterlockedCompareExchange(&g_ConnectionLogOn, 0, 0) || !g_LogProc) return;
     if (InterlockedExchange(&g_Connected, TRUE)) return;
     WCHAR text[] = L"CONNECT \\";
@@ -704,6 +711,7 @@ static void report_async(const WCHAR* text) {
  */
 static void conn_log(BOOL deferred, const WCHAR* alias, const WCHAR* format, ...) {
     if (!InterlockedCompareExchange(&g_Connected, 0, 0) || !g_LogProc) return;
+    if (t_BackgroundThread) deferred = TRUE;
     /* Deferred lines come with the session lock held; during DLL unload no worker is started for them */
     if (deferred && g_SessionShuttingDown) return;
     WCHAR text[1024];
@@ -864,6 +872,7 @@ typedef struct {
     WCHAR version_at[RCLONE_VERSION_AT_CHARS]; /* "<remote> [<label>]": the label's time for rclone; "": now */
     ULONGLONG as_of_ticks;                     /* The label's instant (FILETIME ticks, UTC), when version_at is set */
     int as_of_offset;                          /* Its zone: written, else the local one then (minutes east of UTC) */
+    BOOL deleted;                              /* "<remote> [deleted]": the files deleted from each folder */
     const WCHAR* subpath; /* Below the remote: L"" or "\..." (points into the caller's path) */
 } WfxParsedPath;
 
@@ -879,6 +888,13 @@ typedef struct {
 #define VERSION_LABEL_LEN 29
 /* The latest version of a file in the folder of its versions: "latest <name>" */
 #define VERSION_LATEST L"latest"
+/* A deletion marker there (S3): "<version label> (deleted) <name>" */
+#define VERSION_DELETED L"(deleted)"
+/*
+ * "<remote> [deleted]": the remote's folders with only the files deleted from them (an S3 or B2
+ * remote that lists versions): each as its latest earlier version, dated when it was deleted
+ */
+#define DELETED_LABEL L"deleted"
 
 static ULONGLONG filetime_ticks(const FILETIME* ft) {
     return ((ULONGLONG)ft->dwHighDateTime << 32) | ft->dwLowDateTime;
@@ -950,6 +966,11 @@ static BOOL split_as_of(WfxParsedPath* out) {
     if (len == 0 || out->remote[len - 1] != L']') return TRUE;
     WCHAR* open = wcsrchr(out->remote, L'[');
     if (!open || open == out->remote || open[-1] != L' ') return FALSE;
+    if (wcscmp(open + 1, DELETED_LABEL L"]") == 0) {
+        out->deleted = TRUE;
+        open[-1]     = L'\0';
+        return TRUE;
+    }
     if (!parse_label(open + 1, (size_t)(out->remote + len - 1 - (open + 1)), TRUE, &out->as_of_ticks,
                      &out->as_of_offset) ||
         !format_version_at(out->as_of_ticks, out->version_at, _countof(out->version_at))) {
@@ -961,19 +982,31 @@ static BOOL split_as_of(WfxParsedPath* out) {
 
 /*
  * Whether `item` (`item_len` characters) names a version of the file `file` in the folder of its
- * versions: "latest <file>" (*ticks 0) or "<version label> <file>" (*ticks its time, UTC)
+ * versions: "latest <file>" (*ticks 0), "<version label> <file>" (*ticks its time, UTC) or
+ * "<version label> (deleted) <file>" (*marker TRUE: a deletion marker)
  */
-static BOOL version_item(const WCHAR* item, size_t item_len, const WCHAR* file, size_t file_len, ULONGLONG* ticks) {
+static BOOL version_item(const WCHAR* item, size_t item_len, const WCHAR* file, size_t file_len, ULONGLONG* ticks,
+                         BOOL* marker) {
     *ticks             = 0;
+    *marker            = FALSE;
     size_t latest_len  = wcslen(VERSION_LATEST);
     if (item_len == latest_len + 1 + file_len && wcsncmp(item, VERSION_LATEST, latest_len) == 0 &&
         item[latest_len] == L' ' && wcsncmp(item + latest_len + 1, file, file_len) == 0) {
         return TRUE;
     }
+    size_t deleted_len = wcslen(VERSION_DELETED);
+    size_t name_at     = VERSION_LABEL_LEN + 1;
+    if (item_len == name_at + deleted_len + 1 + file_len && wcsncmp(item + name_at, VERSION_DELETED, deleted_len) == 0 &&
+        item[name_at + deleted_len] == L' ') {
+        *marker = TRUE;
+        name_at += deleted_len + 1;
+    }
     int offset = 0;
-    return item_len == VERSION_LABEL_LEN + 1 + file_len && item[VERSION_LABEL_LEN] == L' ' &&
-           wcsncmp(item + VERSION_LABEL_LEN + 1, file, file_len) == 0 && item[VERSION_LABEL_LEN - 6] == L' ' &&
-           parse_label(item, VERSION_LABEL_LEN, TRUE, ticks, &offset) && *ticks != 0;
+    BOOL ok    = item_len == name_at + file_len && item[VERSION_LABEL_LEN] == L' ' &&
+              wcsncmp(item + name_at, file, file_len) == 0 && item[VERSION_LABEL_LEN - 6] == L' ' &&
+              parse_label(item, VERSION_LABEL_LEN, TRUE, ticks, &offset) && *ticks != 0;
+    if (!ok) *marker = FALSE;
+    return ok;
 }
 
 /*
@@ -1002,6 +1035,7 @@ static WCHAR* split_last(const WCHAR* path, const WCHAR** last) {
  */
 typedef struct {
     BOOL candidate;     /* The name is that of a version of the folder's name */
+    BOOL marker;        /* ...of a deletion marker */
     ULONGLONG ticks;    /* The version's time (UTC); 0: the latest */
     WCHAR* file_path;   /* Heap: the TC path of the file itself (`path` without its last component) */
     WCHAR* parent_path; /* Heap: the folder holding the file */
@@ -1025,7 +1059,7 @@ static void version_name_of(const WCHAR* path, const WCHAR* config_path, Version
     if (!v->file_path) return;
     v->parent_path = split_last(v->file_path, &file);
     if (!v->parent_path) return;
-    v->candidate = version_item(v->name, wcslen(v->name), file, wcslen(file), &v->ticks);
+    v->candidate = version_item(v->name, wcslen(v->name), file, wcslen(file), &v->ticks, &v->marker);
     v->listed    = listing_cache_find(v->file_path, config_path, v->name, &v->item, &v->in_versions);
 }
 
@@ -1275,11 +1309,12 @@ static void options_for_remote(const RcloneConfigEntry* entry, const WCHAR* remo
  *   the user asked, up to MAX_PASSWORD_ATTEMPTS times while rclone refuses it.
  * A typed password is cached once rclone proved it right (password_proven), and a cached one that
  * rclone refuses is forgotten. Returns
- * RCLONE_ERR_CANCELLED when the user cancels the prompt or enters nothing.
+ * RCLONE_ERR_CANCELLED when the user cancels the prompt or enters nothing. Without `may_prompt`
+ * (a worker thread of a dialog) nobody is asked: RCLONE_ERR_PASSWORD_NEEDED instead.
  */
-static RcloneResult run_with_password(const PluginConfig* cfg, const RcloneConfigEntry* entry, const WCHAR* remote,
-                                      const WCHAR* version_at, const RcloneExecOptions* exec, ConfigOperation op,
-                                      void* ctx, WCHAR* err_msg, size_t err_cap) {
+static RcloneResult run_with_password_ex(const PluginConfig* cfg, const RcloneConfigEntry* entry, const WCHAR* remote,
+                                         const WCHAR* version_at, const RcloneExecOptions* exec, ConfigOperation op,
+                                         void* ctx, BOOL may_prompt, WCHAR* err_msg, size_t err_cap) {
     WCHAR password[SESSION_MAX_PASSWORD]; /* Local copy, wiped before returning */
     WCHAR wrong_hint[PASSWORD_HINT_CHARS] = {0};
     ULONGLONG generation = 0;
@@ -1318,7 +1353,7 @@ static RcloneResult run_with_password(const PluginConfig* cfg, const RcloneConfi
             break;
         }
         SecureZeroMemory(password, sizeof(password));
-        if (attempt >= MAX_PASSWORD_ATTEMPTS) break;
+        if (attempt >= MAX_PASSWORD_ATTEMPTS || !may_prompt) break;
         if (!prompt_config_password(entry->alias, typed, wrong_hint, password, _countof(password))) {
             SecureZeroMemory(password, sizeof(password));
             return RCLONE_ERR_CANCELLED;
@@ -1339,6 +1374,12 @@ static RcloneResult run_with_password(const PluginConfig* cfg, const RcloneConfi
     }
     SecureZeroMemory(password, sizeof(password));
     return res;
+}
+
+static RcloneResult run_with_password(const PluginConfig* cfg, const RcloneConfigEntry* entry, const WCHAR* remote,
+                                      const WCHAR* version_at, const RcloneExecOptions* exec, ConfigOperation op,
+                                      void* ctx, WCHAR* err_msg, size_t err_cap) {
+    return run_with_password_ex(cfg, entry, remote, version_at, exec, op, ctx, TRUE, err_msg, err_cap);
 }
 
 /* ------------------------------------------------------------------------------------------ */
@@ -1411,7 +1452,7 @@ static BOOL type_keeps_versions(const WCHAR* type) {
 typedef struct {
     const WCHAR* remote;
     const WCHAR* bucket; /* The first component below the remote; NULL: no versioning to read */
-    BOOL details;        /* The dialog's note: the type also when VersionAt names the remote */
+    BOOL details;        /* The dialog: the type also when VersionAt decides */
     const WCHAR* stat_subpath; /* Non-NULL: whether this is a folder (lsjson --stat) is wanted too */
     BOOL stat_done, is_dir;
     BOOL need_type;
@@ -1468,7 +1509,7 @@ static RcloneResult as_of_offered(const PluginConfig* cfg, const RcloneConfigEnt
     err[0]   = L'\0';
     if (!entry->version_at_auto) {
         *offered = config_remote_matches(entry->version_at, remote);
-        if (!*offered || !probe->details) return RCLONE_OK;
+        if (!probe->details) return RCLONE_OK;
     }
     probe->remote    = remote;
     probe->need_type = !type_cache_get(entry->path, remote, probe->type);
@@ -1482,18 +1523,21 @@ static RcloneResult as_of_offered(const PluginConfig* cfg, const RcloneConfigEnt
 }
 
 /*
- * Whether the versions of files on `remote` are listed (the folder "<file>\"): it is offered as of
- * a time, and of type s3 or b2 - through crypt, rclone could not decrypt the names it gives
- * versions. *offered tells; a failure to read the type is returned.
+ * Whether the versions of files on `remote` are listed (the folder "<file>\", and "<remote>
+ * [deleted]"): it is offered as of a time, and of type s3 or b2 - through crypt, rclone could not
+ * decrypt the names it gives versions. *offered tells, `type` (RCLONE_WORD_CHARS, may be NULL)
+ * gets the type; a failure to read it is returned.
  */
 static RcloneResult versions_offered(const PluginConfig* cfg, const RcloneConfigEntry* entry, const WCHAR* remote,
-                                     const RcloneExecOptions* exec, BOOL* offered, WCHAR* err, size_t err_cap) {
+                                     const RcloneExecOptions* exec, BOOL* offered, WCHAR* type, WCHAR* err,
+                                     size_t err_cap) {
     AsOfProbe probe;
     memset(&probe, 0, sizeof(probe));
     probe.details    = TRUE; /* The type also when VersionAt names the remote */
     BOOL as_of       = FALSE;
     RcloneResult res = as_of_offered(cfg, entry, remote, NULL, exec, &probe, &as_of, err, err_cap);
     *offered         = res == RCLONE_OK && as_of && type_keeps_versions(probe.type);
+    if (type) wcscpy_s(type, RCLONE_WORD_CHARS, probe.type);
     return res;
 }
 
@@ -1507,6 +1551,16 @@ static void as_of_refusal(const RcloneConfigEntry* entry, const WCHAR* remote, c
  */
 static RcloneResult check_as_of(const PluginConfig* cfg, const RcloneConfigEntry* entry, const WfxParsedPath* where,
                                 const RcloneExecOptions* exec, WCHAR* err, size_t err_cap) {
+    if (where->deleted) {
+        BOOL offered     = FALSE;
+        RcloneResult res = versions_offered(cfg, entry, where->remote, exec, &offered, NULL, err, err_cap);
+        if (res != RCLONE_OK || offered) return res;
+        _snwprintf_s(err, err_cap, _TRUNCATE,
+                     L"Deleted files are listed only on S3 and B2 remotes offered as of a time (VersionAt); "
+                     L"'%ls' is not one.", where->remote);
+        report_plugin_error(entry->alias, err);
+        return RCLONE_ERR_PATH_NOT_FOUND;
+    }
     if (where->version_at[0] == L'\0') return RCLONE_OK;
     AsOfProbe probe;
     memset(&probe, 0, sizeof(probe));
@@ -1627,8 +1681,37 @@ static BOOL copy_to_clipboard(HWND owner, const WCHAR* text) {
     return ok;
 }
 
-/* What show_as_of_dialog() returns after "File versions" copied the path (no Total Commander window) */
+/* What show_as_of_dialog() returns after "File versions" or "Deleted files" copied the path (no Total Commander window) */
 #define AS_OF_VERSIONS_COPIED 2001
+#define AS_OF_DELETED_COPIED  2002
+
+/* The worker's message to the dialog: a Size or Space run ended */
+#define WM_PROPS_JOB_DONE (WM_APP + 1)
+
+/* Upper bound of the details text, in UTF-16 units: rclone's details and what Size and Space add */
+#define PROPS_DETAILS_CHARS (RCLONE_DETAILS_BYTES + 4096)
+
+/*
+ * A Size (`rclone size`) or Space (`rclone about`) run, on a worker thread so that the dialog stays
+ * responsive and its button stops it. The worker never asks for a password: the dialog's own runs
+ * just proved or cached it, and Total Commander's dialogs belong to its own thread.
+ */
+typedef struct {
+    const PluginConfig* cfg;
+    const RcloneConfigEntry* entry;
+    const WCHAR* remote;
+    const WCHAR* subpath;    /* Size: the folder below the remote */
+    const WCHAR* version_at; /* Size: as of this time ("" now) */
+    const WCHAR* shown;      /* Size: the remote as its folder is named ("<remote>[ [<label>]]") */
+    BOOL space;              /* rclone about, else rclone size */
+    HWND dlg;                /* Told when done (WM_PROPS_JOB_DONE) */
+    volatile LONG stop;      /* Set by the dialog: the run stops within ~100 ms */
+    RcloneResult res;
+    WCHAR err[512];
+    RcloneSize size;
+    ListingAbout about;
+    double seconds;
+} PropsJob;
 
 typedef struct {
     WCHAR title[MAX_PATH + 16];
@@ -1639,11 +1722,26 @@ typedef struct {
     WCHAR rest[1024];               /* The folder below the remote: "" or "\a\b" */
     WCHAR folder[AS_OF_FOLDER_CHARS]; /* What the dialog shows; "" while the time is not one */
     WCHAR versions[AS_OF_FOLDER_CHARS]; /* The folder of the file's versions; "": none offered */
+    WCHAR deleted[AS_OF_FOLDER_CHARS];  /* The folder's deleted files ("<remote> [deleted]"); "": none offered */
     HWND total_cmd;                   /* Total Commander's main window, NULL when unknown: no "Go to folder" */
+    BOOL as_of;                       /* The remote is offered as of a time; else `note` says why not */
+    BOOL size_offered;                /* Size counts the folder `job.subpath` */
+    WCHAR details[PROPS_DETAILS_CHARS];
+    PropsJob job;
+    HANDLE worker; /* The thread of a Size or Space run, NULL when none was started */
+    BOOL running;
+    int running_id; /* IDC_PROPS_SIZE or IDC_PROPS_SPACE while running */
 } AsOfDialog;
 
 /* The folder for the time typed in the dialog; an invalid time empties it and disables the buttons */
 static void as_of_update(HWND dlg, AsOfDialog* d) {
+    if (!d->as_of) {
+        d->folder[0] = L'\0';
+        SetDlgItemTextW(dlg, IDC_AS_OF_PATH, L"");
+        EnableWindow(GetDlgItem(dlg, IDC_AS_OF_GO), FALSE);
+        EnableWindow(GetDlgItem(dlg, IDC_AS_OF_COPY), FALSE);
+        return;
+    }
     WCHAR text[64] = {0};
     GetDlgItemTextW(dlg, IDC_AS_OF_TIME, text, _countof(text));
     size_t len       = wcslen(text);
@@ -1668,33 +1766,218 @@ static void as_of_update(HWND dlg, AsOfDialog* d) {
     EnableWindow(GetDlgItem(dlg, IDC_AS_OF_COPY), ok);
 }
 
+static BOOL props_job_stopped(void* user_data) {
+    return InterlockedCompareExchange(&((PropsJob*)user_data)->stop, 0, 0) != 0;
+}
+
+static RcloneResult props_job_operation(const ConfigCall* call, void* ctx) {
+    PropsJob* job = (PropsJob*)ctx;
+    if (job->space) {
+        return rclone_about(call->cfg->rclone_path, call->access, job->remote, call->exec, &job->about, call->err,
+                            call->err_cap);
+    }
+    return rclone_size(call->cfg->rclone_path, call->access, job->remote, job->subpath, call->exec, &job->size,
+                       call->err, call->err_cap);
+}
+
+static DWORD WINAPI props_job_thread(LPVOID param) {
+    PropsJob* job = (PropsJob*)param;
+    t_BackgroundThread = TRUE;
+    RcloneExecOptions exec;
+    memset(&exec, 0, sizeof(exec));
+    exec.timeout_ms  = WFX_RCLONE_TIMEOUT_MS;
+    exec.cancel_proc = props_job_stopped;
+    exec.cancel_ctx  = job;
+    ULONGLONG started = GetTickCount64();
+    job->res = run_with_password_ex(job->cfg, job->entry, job->remote, job->space ? NULL : job->version_at, &exec,
+                                    props_job_operation, job, FALSE, job->err, _countof(job->err));
+    job->seconds = (double)(GetTickCount64() - started) / 1000.0;
+    PostMessageW(job->dlg, WM_PROPS_JOB_DONE, 0, 0);
+    return 0;
+}
+
+/* Appends `text` to the details field and shows it */
+static void details_append(HWND dlg, const WCHAR* text) {
+    HWND edit = GetDlgItem(dlg, IDC_PROPS_DETAILS);
+    int len   = GetWindowTextLengthW(edit);
+    SendMessageW(edit, EM_SETSEL, (WPARAM)len, (LPARAM)len);
+    SendMessageW(edit, EM_REPLACESEL, FALSE, (LPARAM)text);
+    SendMessageW(edit, EM_SCROLLCARET, 0, 0);
+}
+
+/* `bytes` as listing_format_bytes() writes it, in UTF-16 */
+static void format_bytes_w(ULONGLONG bytes, WCHAR* out, size_t cap) {
+    char text[64];
+    size_t n = listing_format_bytes(bytes, text, sizeof(text));
+    if (n >= cap) n = 0;
+    for (size_t i = 0; i < n; ++i) out[i] = (WCHAR)text[i];
+    out[n] = L'\0';
+}
+
+/* What a Size or Space run found, for the details field */
+static void props_job_result(const PropsJob* job, WCHAR* out, size_t cap) {
+    size_t len = 0;
+#define PUT(...)                                                                                                       \
+    do {                                                                                                               \
+        int n_ = _snwprintf_s(out + len, cap - len, _TRUNCATE, __VA_ARGS__);                                          \
+        if (n_ < 0) return;                                                                                            \
+        len += (size_t)n_;                                                                                             \
+    } while (0)
+    out[0] = L'\0';
+    if (job->space) {
+        PUT(L"\r\nSpace of %ls:", job->remote);
+    } else {
+        PUT(L"\r\nSize of %ls:%ls:", job->shown, job->subpath);
+    }
+    if (job->res == RCLONE_ERR_CANCELLED) {
+        PUT(L" stopped after %.1f s.\r\n", job->seconds);
+        return;
+    }
+    if (job->res != RCLONE_OK) {
+        PUT(L" failed: %ls\r\n",
+            job->res == RCLONE_ERR_PASSWORD_NEEDED || job->res == RCLONE_ERR_WRONG_PASSWORD
+                ? L"the configuration's password was forgotten meanwhile; list a folder again to enter it."
+            : job->res == RCLONE_ERR_TIMEOUT   ? L"rclone did not finish in time."
+            : job->res == RCLONE_ERR_JSON_PARSE ? L"rclone printed something the plugin does not understand."
+            : job->err[0] != L'\0'              ? job->err
+                                                : L"rclone failed.");
+        return;
+    }
+    WCHAR bytes[64];
+    if (job->space) {
+        static const WCHAR* const names[] = {L"Total", L"Used", L"Free", L"In the trash", L"Other"};
+        const uint64_t values[]           = {job->about.total, job->about.used, job->about.free, job->about.trashed,
+                                             job->about.other};
+        BOOL any = FALSE;
+        for (size_t i = 0; i < _countof(values); ++i) {
+            if (values[i] == LISTING_SIZE_UNKNOWN) continue;
+            format_bytes_w(values[i], bytes, _countof(bytes));
+            PUT(L"\r\n  %ls: %ls", names[i], bytes);
+            any = TRUE;
+        }
+        if (job->about.objects != LISTING_SIZE_UNKNOWN) {
+            PUT(L"\r\n  Objects: %llu", (unsigned long long)job->about.objects);
+            any = TRUE;
+        }
+        PUT(L"%ls\r\n", any ? L"" : L" the remote tells nothing.");
+    } else {
+        format_bytes_w(job->size.bytes, bytes, _countof(bytes));
+        PUT(L"\r\n  %llu files, %ls", (unsigned long long)job->size.count, bytes);
+        if (job->size.sizeless > 0) {
+            PUT(L"\r\n  %llu of them of unknown size, not counted", (unsigned long long)job->size.sizeless);
+        }
+        PUT(L"\r\n  (counted in %.1f s)\r\n", job->seconds);
+    }
+#undef PUT
+}
+
+/* Starts Size or Space (`id`), or stops the one running; the other button waits meanwhile */
+static void props_job_toggle(HWND dlg, AsOfDialog* d, int id) {
+    if (d->running) {
+        if (id == d->running_id) InterlockedExchange(&d->job.stop, 1);
+        return;
+    }
+    if (d->worker) { /* The last one has ended (WM_PROPS_JOB_DONE) */
+        WaitForSingleObject(d->worker, INFINITE);
+        CloseHandle(d->worker);
+        d->worker = NULL;
+    }
+    d->job.space = id == IDC_PROPS_SPACE;
+    d->job.dlg   = dlg;
+    d->job.stop  = 0;
+    d->job.err[0] = L'\0';
+    d->worker    = CreateThread(NULL, 0, props_job_thread, &d->job, 0, NULL);
+    if (!d->worker) {
+        details_append(dlg, L"\r\nrclone could not be run: no thread.\r\n");
+        return;
+    }
+    d->running    = TRUE;
+    d->running_id = id;
+    SetDlgItemTextW(dlg, id, L"&Stop");
+    EnableWindow(GetDlgItem(dlg, id == IDC_PROPS_SIZE ? IDC_PROPS_SPACE : IDC_PROPS_SIZE), FALSE);
+    details_append(dlg, d->job.space ? L"\r\nReading the remote's space (rclone about)..." :
+                                       L"\r\nCounting the files below the folder (rclone size)...");
+}
+
+static void props_job_done(HWND dlg, AsOfDialog* d) {
+    if (!d->running) return;
+    WCHAR text[1024];
+    props_job_result(&d->job, text, _countof(text));
+    details_append(dlg, text);
+    log_write(L"Properties: %ls of %ls:%ls %ls in %.1f s", d->job.space ? L"space" : L"size", d->job.remote,
+              d->job.space ? L"" : d->job.subpath, d->job.res == RCLONE_OK ? L"read" : L"not read", d->job.seconds);
+    d->running = FALSE;
+    SetDlgItemTextW(dlg, IDC_PROPS_SIZE, L"&Size");
+    SetDlgItemTextW(dlg, IDC_PROPS_SPACE, L"S&pace");
+    EnableWindow(GetDlgItem(dlg, IDC_PROPS_SIZE), d->size_offered);
+    EnableWindow(GetDlgItem(dlg, IDC_PROPS_SPACE), TRUE);
+}
+
+/* Ends the dialog with `result`, stopping a run first (show_as_of waits for its thread) */
+static void props_end(HWND dlg, AsOfDialog* d, INT_PTR result) {
+    if (d->running) InterlockedExchange(&d->job.stop, 1);
+    EndDialog(dlg, result);
+}
+
+/* "File versions" and "Deleted files": go to `folder`, or copy it without Total Commander's window */
+static void props_go_or_copy(HWND dlg, AsOfDialog* d, const WCHAR* folder, int id, INT_PTR copied) {
+    if (folder[0] == L'\0') return;
+    if (d->total_cmd) {
+        props_end(dlg, d, id);
+    } else if (copy_to_clipboard(dlg, folder)) {
+        props_end(dlg, d, copied);
+    } else {
+        log_write(L"The clipboard could not be set");
+        MessageBeep(MB_ICONWARNING);
+    }
+}
+
 /*
- * IDD_AS_OF: the time typed (it has the focus, selected) names the folder below; "Go to folder"
- * (the default, also Enter) closes and has Total Commander go there, "Copy to clipboard" copies
- * the path and closes, Close (also Esc) closes. Without Total Commander's window "Go to folder" is
- * disabled and "Copy to clipboard" the default. "File versions" (a file of a remote that lists
- * versions only) goes to the folder of the file's versions, or copies its path without the window.
+ * IDD_AS_OF, the properties of a folder or file: its details on top, read before the dialog
+ * opened; "Size" counts the files below a folder and "Space" reads the remote's space, each on a
+ * worker thread that the same button (then "Stop") stops. "File versions" (a file of a remote that
+ * lists versions) goes to the folder of the file's versions and "Deleted files" to the folder's
+ * deleted files, or copy their path without Total Commander's window.
+ *
+ * Below, the remote as of a time, where it is offered: the time typed (it has the focus, selected)
+ * names the folder below; "Go to folder" (the default, also Enter) closes and has Total Commander
+ * go there, "Copy to clipboard" copies the path and closes, Close (also Esc) closes. Without Total
+ * Commander's window "Go to folder" is disabled and "Copy to clipboard" the default. Where it is not
+ * offered, the note says why and Close is the default.
  */
 static INT_PTR CALLBACK as_of_proc(HWND dlg, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (msg == WM_INITDIALOG) {
         AsOfDialog* d = (AsOfDialog*)lparam;
         SetWindowLongPtrW(dlg, DWLP_USER, lparam);
         SetWindowTextW(dlg, d->title);
+        SendDlgItemMessageW(dlg, IDC_PROPS_DETAILS, EM_SETLIMITTEXT, PROPS_DETAILS_CHARS * 2, 0);
+        SetDlgItemTextW(dlg, IDC_PROPS_DETAILS, d->details);
         SetDlgItemTextW(dlg, IDC_AS_OF_WHAT, d->what);
         SetDlgItemTextW(dlg, IDC_AS_OF_NOTE, d->note);
         SetDlgItemTextW(dlg, IDC_AS_OF_TIME, d->initial); /* EN_CHANGE: as_of_update() */
         as_of_update(dlg, d);
+        EnableWindow(GetDlgItem(dlg, IDC_AS_OF_TIME), d->as_of);
         EnableWindow(GetDlgItem(dlg, IDC_AS_OF_VERSIONS), d->versions[0] != L'\0');
-        if (!d->total_cmd) {
+        EnableWindow(GetDlgItem(dlg, IDC_PROPS_DELETED), d->deleted[0] != L'\0');
+        EnableWindow(GetDlgItem(dlg, IDC_PROPS_SIZE), d->size_offered);
+        HWND focus = GetDlgItem(dlg, IDC_AS_OF_TIME);
+        if (!d->as_of) {
+            SendDlgItemMessageW(dlg, IDC_AS_OF_GO, BM_SETSTYLE, BS_PUSHBUTTON, TRUE);
+            SendMessageW(dlg, DM_SETDEFID, IDCANCEL, 0);
+            focus = GetDlgItem(dlg, IDCANCEL);
+        } else if (!d->total_cmd) {
             SendDlgItemMessageW(dlg, IDC_AS_OF_GO, BM_SETSTYLE, BS_PUSHBUTTON, TRUE);
             SendMessageW(dlg, DM_SETDEFID, IDC_AS_OF_COPY, 0);
         }
-        HWND time = GetDlgItem(dlg, IDC_AS_OF_TIME);
-        SetFocus(time);
-        SendMessageW(time, EM_SETSEL, 0, -1);
+        SetFocus(focus);
+        if (d->as_of) SendMessageW(focus, EM_SETSEL, 0, -1);
         return FALSE; /* Focus set here */
     }
     AsOfDialog* d = (AsOfDialog*)GetWindowLongPtrW(dlg, DWLP_USER);
+    if (msg == WM_PROPS_JOB_DONE && d) {
+        props_job_done(dlg, d);
+        return TRUE;
+    }
     if (msg == WM_COMMAND && d) {
         WORD id = LOWORD(wparam);
         if (id == IDC_AS_OF_TIME && HIWORD(wparam) == EN_CHANGE) {
@@ -1702,19 +1985,23 @@ static INT_PTR CALLBACK as_of_proc(HWND dlg, UINT msg, WPARAM wparam, LPARAM lpa
             return TRUE;
         }
         if (id == IDCANCEL) {
-            EndDialog(dlg, id);
+            props_end(dlg, d, id);
+            return TRUE;
+        }
+        if (id == IDC_PROPS_SIZE || id == IDC_PROPS_SPACE) {
+            if (id == IDC_PROPS_SPACE || d->size_offered) props_job_toggle(dlg, d, id);
             return TRUE;
         }
         if (id == IDC_AS_OF_VERSIONS) {
-            if (d->versions[0] == L'\0') return TRUE;
-            if (d->total_cmd) {
-                EndDialog(dlg, id);
-            } else if (copy_to_clipboard(dlg, d->versions)) {
-                EndDialog(dlg, AS_OF_VERSIONS_COPIED);
-            } else {
-                log_write(L"The clipboard could not be set");
-                MessageBeep(MB_ICONWARNING);
-            }
+            props_go_or_copy(dlg, d, d->versions, id, AS_OF_VERSIONS_COPIED);
+            return TRUE;
+        }
+        if (id == IDC_PROPS_DELETED) {
+            props_go_or_copy(dlg, d, d->deleted, id, AS_OF_DELETED_COPIED);
+            return TRUE;
+        }
+        if (id == IDOK && !d->as_of) {
+            props_end(dlg, d, IDCANCEL);
             return TRUE;
         }
         if ((id == IDOK || id == IDC_AS_OF_GO || id == IDC_AS_OF_COPY) && d->folder[0] == L'\0') {
@@ -1723,12 +2010,12 @@ static INT_PTR CALLBACK as_of_proc(HWND dlg, UINT msg, WPARAM wparam, LPARAM lpa
         }
         if (id == IDOK) id = d->total_cmd ? IDC_AS_OF_GO : IDC_AS_OF_COPY;
         if (id == IDC_AS_OF_GO && d->total_cmd) {
-            EndDialog(dlg, id);
+            props_end(dlg, d, id);
             return TRUE;
         }
         if (id == IDC_AS_OF_COPY) {
             if (copy_to_clipboard(dlg, d->folder)) {
-                EndDialog(dlg, id);
+                props_end(dlg, d, id);
             } else {
                 log_write(L"The clipboard could not be set");
                 MessageBeep(MB_ICONWARNING);
@@ -1787,14 +2074,78 @@ static void as_of_note(const AsOfProbe* pr, const WCHAR* bucket, WCHAR* out, siz
     }
 }
 
+/* TRUE for the remote types that store hashes: elsewhere (local, sftp...) rclone may read whole files */
+static BOOL type_stores_hashes(const WCHAR* type) {
+    static const WCHAR* const types[] = {L"s3",    L"b2",       L"azureblob", L"swift", L"drive",
+                                         L"onedrive", L"dropbox", L"box",       L"pcloud"};
+    for (size_t i = 0; i < _countof(types); ++i) {
+        if (wcscmp(type, types[i]) == 0) return TRUE;
+    }
+    return FALSE;
+}
+
+/* What details_operation() reads: `rclone lsjson --stat --metadata` of one path */
+typedef struct {
+    const WCHAR* remote;
+    const WCHAR* subpath;
+    BOOL hashes;
+    char text[RCLONE_DETAILS_BYTES];
+} DetailsRead;
+
+static RcloneResult details_operation(const ConfigCall* call, void* ctx_ptr) {
+    DetailsRead* ctx = (DetailsRead*)ctx_ptr;
+    return rclone_stat_details(call->cfg->rclone_path, call->access, ctx->remote, ctx->subpath, ctx->hashes,
+                               call->exec, ctx->text, sizeof(ctx->text), call->err, call->err_cap);
+}
+
+/* Appends to `out` (`cap` units) formatted text, its line breaks made CRLF for an edit field */
+static void details_add(WCHAR* out, size_t cap, const WCHAR* format, ...) {
+    WCHAR text[1024];
+    va_list args;
+    va_start(args, format);
+    _vsnwprintf_s(text, _countof(text), _TRUNCATE, format, args);
+    va_end(args);
+    size_t len = wcslen(out);
+    for (const WCHAR* p = text; *p && len + 2 < cap; ++p) {
+        if (*p == L'\n') out[len++] = L'\r';
+        out[len++] = *p;
+    }
+    out[len] = L'\0';
+}
+
+/* Appends UTF-8 lines (rclone_stat_details) to `out`, CRLF */
+static void details_add_utf8(WCHAR* out, size_t cap, const char* text) {
+    int chars = MultiByteToWideChar(CP_UTF8, 0, text, -1, NULL, 0);
+    WCHAR* wide = chars > 0 ? (WCHAR*)malloc((size_t)chars * sizeof(WCHAR)) : NULL;
+    if (!wide) return;
+    MultiByteToWideChar(CP_UTF8, 0, text, -1, wide, chars);
+    size_t len = wcslen(out);
+    for (const WCHAR* p = wide; *p && len + 2 < cap; ++p) {
+        if (*p == L'\n') out[len++] = L'\r';
+        out[len++] = *p;
+    }
+    out[len] = L'\0';
+    free(wide);
+}
+
+/* The label of `ticks` in local time with its zone, to the millisecond */
+static void local_label(ULONGLONG ticks, WCHAR* out, size_t cap) {
+    format_label(ticks, local_offset_at(ticks), TIMESTAMP_LABEL_TYPED | TIMESTAMP_LABEL_MS, out, cap);
+}
+
 /*
- * Alt+Enter on a folder or file inside a remote ("properties"): the dialog choosing the time to
- * show the remote as of, then the folder "<remote> [<time>]" with the same path (a file's folder
- * for a file), or the remote as it is now. On a file of a remote that lists versions, also the
- * folder of its versions; on a version there, the file's folder as of the version's time. Returns
- * an FS_EXEC_* code.
+ * Alt+Enter on a folder or file inside a remote ("properties"): the dialog of its details and of
+ * the remote as of an earlier time, then the folder "<remote> [<time>]" with the same path (a
+ * file's folder for a file), or the remote as it is now. On a file of a remote that lists
+ * versions, also the folder of its versions, and the folder's deleted files; on a version there,
+ * the file's folder as of the version's time. Returns an FS_EXEC_* code.
+ *
+ * The details of a file are read with `rclone lsjson --stat --metadata` (with hashes where the
+ * remote stores them) as the path stands: as of its time, a version as of the version's; those of
+ * a deletion marker and of a deleted file come from their listing.
  */
-static int show_as_of(HWND main_win, const WCHAR* remote_name, const WfxParsedPath* where) {
+/* Not inlined into FsExecuteFileW, whose other branches have large frames of their own */
+static DECLSPEC_NOINLINE int show_as_of(HWND main_win, const WCHAR* remote_name, const WfxParsedPath* where) {
     PluginConfig cfg;
     load_config(&cfg);
     const RcloneConfigEntry* entry = config_find(&cfg, where->alias);
@@ -1803,11 +2154,13 @@ static int show_as_of(HWND main_win, const WCHAR* remote_name, const WfxParsedPa
         config_free(&cfg);
         return check == CONFIG_UNUSABLE ? FS_EXEC_ERROR : FS_EXEC_OK;
     }
-    AsOfDialog* d = (AsOfDialog*)calloc(1, sizeof(AsOfDialog));
-    AsOfProbe* pr = (AsOfProbe*)calloc(1, sizeof(AsOfProbe));
-    if (!d || !pr) {
+    AsOfDialog* d   = (AsOfDialog*)calloc(1, sizeof(AsOfDialog));
+    AsOfProbe* pr   = (AsOfProbe*)calloc(1, sizeof(AsOfProbe));
+    DetailsRead* dr = (DetailsRead*)calloc(1, sizeof(DetailsRead));
+    if (!d || !pr || !dr) {
         free(d);
         free(pr);
+        free(dr);
         config_free(&cfg);
         return FS_EXEC_ERROR;
     }
@@ -1824,6 +2177,7 @@ static int show_as_of(HWND main_win, const WCHAR* remote_name, const WfxParsedPa
         log_write(L"Properties of %ls refused: the path is too long", remote_name);
         free(d);
         free(pr);
+        free(dr);
         config_free(&cfg);
         return FS_EXEC_ERROR;
     }
@@ -1839,6 +2193,8 @@ static int show_as_of(HWND main_win, const WCHAR* remote_name, const WfxParsedPa
         known  = TRUE;
         folder = (version.item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     }
+    /* A file of "<remote> [deleted]" as listed: its latest earlier version's time in ftCreationTime */
+    BOOL deleted_file = where->deleted && !is_version && version.listed && !version.in_versions && !folder;
     if (is_version) { /* Up from the version and from its file */
         for (int up = 0; up < 2; ++up) {
             while (rest_len > 0 && sub[rest_len - 1] != L'\\') rest_len--;
@@ -1874,27 +2230,109 @@ static int show_as_of(HWND main_win, const WCHAR* remote_name, const WfxParsedPa
         wmemcpy(d->rest + 1, sub, rest_len);
         d->rest[rest_len + 1] = L'\0';
     }
+    BOOL versions_listed = offered && type_keeps_versions(pr->type);
     int rc = FS_EXEC_OK;
     if (res != RCLONE_OK) {
         log_write(L"Properties of %ls: %ls", remote_name, err_msg);
         if (res != RCLONE_ERR_CANCELLED) handle_rclone_failure(res, entry->alias, err_msg);
         rc = res == RCLONE_ERR_CANCELLED ? FS_EXEC_OK : FS_EXEC_ERROR;
-    } else if (!offered) {
-        WCHAR why[512], unused[4] = {0};
-        as_of_refusal(entry, where->remote, pr->type, why, _countof(why));
-        log_write(L"Properties of %ls: %ls", remote_name, why);
-        if (g_RequestProc) g_RequestProc(g_PluginNr, RT_MsgOK, cfg.root_name, why, unused, _countof(unused));
     } else {
-        _snwprintf_s(d->title, _countof(d->title), _TRUNCATE, L"%ls as of", where->remote);
+        /* The details */
+        WCHAR label[AS_OF_LABEL_CHARS];
+        size_t cap = _countof(d->details);
+        if (folder) {
+            if (path_len == 0) {
+                details_add(d->details, cap, L"Remote %ls, of type %ls\n", where->remote,
+                            pr->type[0] != L'\0' ? pr->type : L"unknown");
+            } else {
+                details_add(d->details, cap, L"Folder %ls:%.*ls\n", where->remote, (int)path_len, sub);
+            }
+            if (where->deleted) details_add(d->details, cap, L"Listed: the files deleted from it\n");
+            details_add(d->details, cap, L"Size counts the files below it, Space reads the remote's.\n");
+        } else if (is_version && version.marker) {
+            local_label(version.ticks, label, _countof(label));
+            details_add(d->details, cap,
+                        L"Deletion marker: the file was deleted at %ls.\nIt holds no data; the version before it is "
+                        L"the file as it was last.\n", label);
+        } else if (deleted_file) {
+            ULONGLONG stored  = filetime_ticks(&version.item.ftCreationTime);
+            ULONGLONG deleted = filetime_ticks(&version.item.ftLastWriteTime);
+            WCHAR bytes[64];
+            format_bytes_w(((ULONGLONG)version.item.nFileSizeHigh << 32) | version.item.nFileSizeLow, bytes,
+                           _countof(bytes));
+            details_add(d->details, cap, L"Deleted file %ls:%.*ls\n", where->remote, (int)path_len, sub);
+            if (deleted > stored) {
+                local_label(deleted, label, _countof(label));
+                details_add(d->details, cap, L"Deleted: %ls\n", label);
+            } else {
+                details_add(d->details, cap, L"Deleted: after its last version (no deletion marker listed: %ls)\n",
+                            wcscmp(pr->type, L"b2") == 0 ? L"B2 hides files without one" : L"none left");
+            }
+            local_label(stored, label, _countof(label));
+            details_add(d->details, cap, L"Last version: stored %ls, %ls\nCopying it (F5) copies that version.\n",
+                        label, bytes);
+        } else if (is_file || is_version) {
+            WCHAR* file_subpath = NULL;
+            const WCHAR* unused = NULL;
+            WCHAR at[RCLONE_VERSION_AT_CHARS] = {0};
+            const WCHAR* version_at = where->version_at;
+            if (is_version) {
+                file_subpath = split_last(where->subpath, &unused);
+                if (version.ticks != 0) format_version_at(version.ticks, at, _countof(at));
+                version_at = at;
+                if (version.ticks != 0) {
+                    local_label(version.ticks, label, _countof(label));
+                    details_add(d->details, cap, L"Version stored at %ls\n", label);
+                } else {
+                    details_add(d->details, cap, L"The latest version\n");
+                }
+            } else if (where->version_at[0] != L'\0') {
+                local_label(where->as_of_ticks, label, _countof(label));
+                details_add(d->details, cap, L"As of %ls\n", label);
+            }
+            dr->remote  = where->remote;
+            dr->subpath = is_version ? file_subpath : where->subpath;
+            dr->hashes  = type_stores_hashes(pr->type);
+            RcloneResult details = dr->subpath ? run_with_password(&cfg, entry, where->remote, version_at, &exec,
+                                                                   details_operation, dr, err_msg, _countof(err_msg))
+                                               : RCLONE_ERR_INVALID_ARG;
+            if (details == RCLONE_OK) {
+                details_add_utf8(d->details, cap, dr->text);
+                if (!dr->hashes) {
+                    details_add(d->details, cap, L"(No hashes: a remote of type %ls would compute them from the "
+                                                 L"whole file.)\n", pr->type[0] != L'\0' ? pr->type : L"unknown");
+                }
+            } else {
+                details_add(d->details, cap, L"The details could not be read%ls%ls\n",
+                            details == RCLONE_ERR_CANCELLED ? L" (cancelled)" : L": ",
+                            details == RCLONE_ERR_CANCELLED ? L"" : err_msg[0] != L'\0' ? err_msg : L"rclone failed.");
+            }
+            log_write(L"Properties of %ls: details %ls", remote_name, details == RCLONE_OK ? L"read" : L"not read");
+            free(file_subpath);
+        }
+
+        /* The remote as of a time */
+        d->as_of = offered;
+        _snwprintf_s(d->title, _countof(d->title), _TRUNCATE, L"%ls properties", where->remote);
         _snwprintf_s(d->what, _countof(d->what), _TRUNCATE,
-                     is_version && version.ticks != 0 ? L"Show %ls:%.*ls as it was when this version was stored, or at:"
-                                                      : L"Show %ls:%.*ls as it was at:",
+                     is_version && version.ticks != 0
+                         ? (version.marker ? L"Show %ls:%.*ls as it was just before this deletion, or at:"
+                                           : L"Show %ls:%.*ls as it was when this version was stored, or at:")
+                     : deleted_file ? L"Show %ls:%.*ls as it was when the last version was stored, or at:"
+                                    : L"Show %ls:%.*ls as it was at:",
                      where->remote, (int)rest_len, sub);
-        as_of_note(pr, pr->bucket, d->note, _countof(d->note));
+        if (offered) {
+            as_of_note(pr, pr->bucket, d->note, _countof(d->note));
+        } else {
+            as_of_refusal(entry, where->remote, pr->type, d->note, _countof(d->note));
+        }
         ULONGLONG ticks = 0;
         int offset      = 0;
         if (is_version && version.ticks != 0) {
-            ticks  = version.ticks;
+            ticks  = version.marker ? version.ticks - TIMESTAMP_TICKS_PER_MS : version.ticks;
+            offset = local_offset_at(ticks);
+        } else if (deleted_file) {
+            ticks  = filetime_ticks(&version.item.ftCreationTime);
             offset = local_offset_at(ticks);
         } else if (where->version_at[0] != L'\0') {
             ticks  = where->as_of_ticks;
@@ -1909,19 +2347,39 @@ static int show_as_of(HWND main_win, const WCHAR* remote_name, const WfxParsedPa
         format_label(ticks, offset, TIMESTAMP_LABEL_TYPED, d->initial, _countof(d->initial));
         _snwprintf_s(d->prefix, _countof(d->prefix), _TRUNCATE, L"\\\\\\%ls\\%ls\\%ls", cfg.root_name, entry->alias,
                      where->remote);
-        if (is_file && type_keeps_versions(pr->type)) {
+        if (is_file && versions_listed) {
             _snwprintf_s(d->versions, _countof(d->versions), _TRUNCATE, L"\\\\\\%ls\\%ls\\%ls\\%.*ls\\", cfg.root_name,
-                         entry->alias, where->remote_folder, (int)path_len, sub);
+                         entry->alias, where->deleted ? where->remote : where->remote_folder, (int)path_len, sub);
         }
+        if (versions_listed && !where->deleted) {
+            _snwprintf_s(d->deleted, _countof(d->deleted), _TRUNCATE, L"%ls [%ls]%ls\\", d->prefix, DELETED_LABEL,
+                         d->rest);
+        }
+
+        /* Size and Space */
+        d->size_offered   = folder && !where->deleted;
+        d->job.cfg        = &cfg;
+        d->job.entry      = entry;
+        d->job.remote     = where->remote;
+        d->job.shown      = where->remote_folder;
+        d->job.subpath    = d->rest;
+        d->job.version_at = where->version_at;
+
         d->total_cmd  = main_win ? GetAncestor(main_win, GA_ROOT) : NULL;
         INT_PTR shown = show_as_of_dialog(main_win, d);
-        if (shown == IDC_AS_OF_GO || shown == IDC_AS_OF_VERSIONS) {
-            const WCHAR* target = shown == IDC_AS_OF_GO ? d->folder : d->versions;
-            BOOL asked          = go_to_folder(d->total_cmd, target);
+        if (d->worker) { /* Stopped by closing the dialog: it ends within ~100 ms */
+            InterlockedExchange(&d->job.stop, 1);
+            WaitForSingleObject(d->worker, INFINITE);
+            CloseHandle(d->worker);
+        }
+        const WCHAR* target = shown == IDC_AS_OF_GO || shown == IDC_AS_OF_COPY ? d->folder
+                            : shown == IDC_PROPS_DELETED || shown == AS_OF_DELETED_COPIED ? d->deleted
+                                                                                          : d->versions;
+        if (shown == IDC_AS_OF_GO || shown == IDC_AS_OF_VERSIONS || shown == IDC_PROPS_DELETED) {
+            BOOL asked = go_to_folder(d->total_cmd, target);
             log_write(L"Properties of %ls: %ls %ls", remote_name, asked ? L"going to" : L"could not go to", target);
-        } else if (shown == IDC_AS_OF_COPY || shown == AS_OF_VERSIONS_COPIED) {
-            log_write(L"Properties of %ls: %ls copied to the clipboard", remote_name,
-                      shown == IDC_AS_OF_COPY ? d->folder : d->versions);
+        } else if (shown == IDC_AS_OF_COPY || shown == AS_OF_VERSIONS_COPIED || shown == AS_OF_DELETED_COPIED) {
+            log_write(L"Properties of %ls: %ls copied to the clipboard", remote_name, target);
         } else if (shown <= 0) {
             log_write(L"Properties of %ls: the dialog could not be shown (error %lu)", remote_name, GetLastError());
         }
@@ -1929,6 +2387,7 @@ static int show_as_of(HWND main_win, const WCHAR* remote_name, const WfxParsedPa
     version_name_free(&version);
     free(d);
     free(pr);
+    free(dr);
     config_free(&cfg);
     return rc;
 }
@@ -2171,6 +2630,7 @@ static RcloneResult list_operation(const ConfigCall* call, void* ctx_ptr) {
 /* What versions_operation() lists: the versions of the file `where->subpath` names */
 typedef struct {
     const WfxParsedPath* where;
+    BOOL with_deleted; /* Its deletion markers too (S3) */
     WIN32_FIND_DATAW* items;
     size_t count;
 } VersionsContext;
@@ -2184,7 +2644,7 @@ static RcloneResult versions_operation(const ConfigCall* call, void* ctx_ptr) {
     RcloneVersion* list = NULL;
     size_t count        = 0;
     RcloneResult res = rclone_list_versions(call->cfg->rclone_path, call->access, ctx->where->remote, folder, file,
-                                            call->exec, &list, &count, call->err, call->err_cap);
+                                            ctx->with_deleted, call->exec, &list, &count, call->err, call->err_cap);
     if (res == RCLONE_OK && count > 0) {
         ctx->items = (WIN32_FIND_DATAW*)calloc(count, sizeof(WIN32_FIND_DATAW));
         if (!ctx->items) res = RCLONE_ERR_OUT_OF_MEMORY;
@@ -2200,7 +2660,8 @@ static RcloneResult versions_operation(const ConfigCall* call, void* ctx_ptr) {
         WIN32_FIND_DATAW* item = &ctx->items[ctx->count];
         *item                  = list[i].find;
         if (label[0] == L'\0' ||
-            _snwprintf_s(item->cFileName, _countof(item->cFileName), _TRUNCATE, L"%ls %ls", label, file) < 0) {
+            _snwprintf_s(item->cFileName, _countof(item->cFileName), _TRUNCATE, L"%ls %ls%ls%ls", label,
+                         list[i].deleted ? VERSION_DELETED : L"", list[i].deleted ? L" " : L"", file) < 0) {
             log_write(L"A version of %ls:%ls is left out: its name would be too long", ctx->where->remote,
                       ctx->where->subpath);
             continue;
@@ -2230,18 +2691,101 @@ static RcloneResult list_versions_folder(const PluginConfig* cfg, const RcloneCo
     *items           = NULL;
     *count           = 0;
     BOOL offered     = FALSE;
-    RcloneResult res = versions_offered(cfg, entry, where->remote, exec, &offered, err, err_cap);
+    WCHAR type[RCLONE_WORD_CHARS] = {0};
+    RcloneResult res = versions_offered(cfg, entry, where->remote, exec, &offered, type, err, err_cap);
     if (res != RCLONE_OK) return res;
     if (!offered) {
         _snwprintf_s(err, err_cap, _TRUNCATE, L"%ls:%ls is a file; versions are listed only on S3 and B2 remotes "
                      L"offered as of a time (VersionAt)", where->remote, where->subpath);
         return RCLONE_ERR_PATH_NOT_FOUND;
     }
-    VersionsContext ctx = {where, NULL, 0};
+    VersionsContext ctx = {where, wcscmp(type, L"s3") == 0, NULL, 0};
     res = run_with_password(cfg, entry, where->remote, NULL, exec, versions_operation, &ctx, err, err_cap);
     *items = ctx.items;
     *count = ctx.count;
     return res;
+}
+
+static void set_filetime_ticks(FILETIME* ft, ULONGLONG ticks) {
+    ft->dwLowDateTime  = (DWORD)(ticks & 0xFFFFFFFFULL);
+    ft->dwHighDateTime = (DWORD)(ticks >> 32);
+}
+
+/* Orders a folder's versions by name, folders before files of the same name, then by time */
+static int compare_folder_versions(const void* a, const void* b) {
+    const RcloneVersion* x = (const RcloneVersion*)a;
+    const RcloneVersion* y = (const RcloneVersion*)b;
+    int c = wcscmp(x->find.cFileName, y->find.cFileName);
+    if (c != 0) return c;
+    BOOL x_dir = (x->find.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    BOOL y_dir = (y->find.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (x_dir != y_dir) return x_dir ? -1 : 1;
+    return x->ticks < y->ticks ? -1 : x->ticks > y->ticks ? 1 : 0;
+}
+
+/* What deleted_operation() lists: the folder `where->subpath` of "<remote> [deleted]" */
+typedef struct {
+    const WfxParsedPath* where;
+    BOOL with_deleted; /* Deletion markers tell when (S3) */
+    WIN32_FIND_DATAW* items;
+    size_t count;
+} DeletedContext;
+
+/*
+ * The folders of a folder, every one that holds versions (also those holding only deleted
+ * files), and its files without a latest version: each as its latest earlier version (the size,
+ * and that version's time in ftCreationTime: what is copied), dated when it was deleted - the
+ * newest deletion marker after that version, else (B2, whose listing has none) the version's time.
+ */
+static RcloneResult deleted_operation(const ConfigCall* call, void* ctx_ptr) {
+    DeletedContext* ctx = (DeletedContext*)ctx_ptr;
+    ULONGLONG started   = GetTickCount64();
+    RcloneVersion* list = NULL;
+    size_t count        = 0;
+    RcloneResult res = rclone_list_versions(call->cfg->rclone_path, call->access, ctx->where->remote,
+                                            ctx->where->subpath, NULL, ctx->with_deleted, call->exec, &list, &count,
+                                            call->err, call->err_cap);
+    if (res == RCLONE_OK && count > 0) {
+        ctx->items = (WIN32_FIND_DATAW*)calloc(count, sizeof(WIN32_FIND_DATAW));
+        if (!ctx->items) res = RCLONE_ERR_OUT_OF_MEMORY;
+    }
+    if (res == RCLONE_OK && count > 1) qsort(list, count, sizeof(RcloneVersion), compare_folder_versions);
+    for (size_t i = 0, end = 0; res == RCLONE_OK && i < count; i = end) {
+        BOOL dir = (list[i].find.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        BOOL latest = FALSE;
+        const RcloneVersion* newest = NULL;
+        ULONGLONG marker = 0;
+        for (end = i; end < count && wcscmp(list[end].find.cFileName, list[i].find.cFileName) == 0 &&
+                      ((list[end].find.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) == dir;
+             ++end) {
+            if (list[end].deleted) {
+                marker = list[end].ticks; /* Ordered by time: the newest is last */
+            } else if (list[end].ticks == 0) {
+                latest = TRUE;
+            } else {
+                newest = &list[end];
+            }
+        }
+        if (dir) {
+            ctx->items[ctx->count++] = list[i].find;
+        } else if (!latest && newest) {
+            WIN32_FIND_DATAW* item = &ctx->items[ctx->count++];
+            *item                  = newest->find;
+            set_filetime_ticks(&item->ftCreationTime, newest->ticks);
+            set_filetime_ticks(&item->ftLastWriteTime, marker > newest->ticks ? marker : newest->ticks);
+        }
+    }
+    free(list);
+    if (res != RCLONE_OK) {
+        free(ctx->items);
+        ctx->items = NULL;
+        ctx->count = 0;
+        return res;
+    }
+    conn_log(FALSE, call->entry->alias, L"%ls:%ls: %u deleted files and folders listed by rclone in %.1f s",
+             ctx->where->remote, ctx->where->subpath, (unsigned)ctx->count,
+             (double)(GetTickCount64() - started) / 1000.0);
+    return RCLONE_OK;
 }
 
 HANDLE __stdcall FsFindFirst(char* Path, WIN32_FIND_DATAA* FindData) {
@@ -2331,12 +2875,39 @@ HANDLE __stdcall FsFindFirstW(WCHAR* Path, WIN32_FIND_DATAW* FindData) {
     ULONGLONG generation = listing_cache_generation();
     ListContext ctx      = {&where, NULL, 0, FALSE};
     res                  = RCLONE_OK;
-    if (!names_file) {
+    if (!names_file && where.deleted) {
+        WCHAR type[RCLONE_WORD_CHARS] = {0};
+        type_cache_get(entry->path, where.remote, type); /* check_as_of() read it */
+        DeletedContext deleted = {&where, wcscmp(type, L"s3") == 0, NULL, 0};
+        res = run_with_password(&cfg, entry, where.remote, NULL, &exec, deleted_operation, &deleted, err_msg,
+                                _countof(err_msg));
+        ctx.items = deleted.items;
+        ctx.count = deleted.count;
+    } else if (!names_file) {
         res = run_with_password(&cfg, entry, where.level == WFX_PATH_REMOTE ? where.remote : NULL, where.version_at,
                                 &exec, list_operation, &ctx, err_msg, _countof(err_msg));
         names_file = res == RCLONE_ERR_PATH_NOT_FOUND && ctx.names_file;
-    }
-    if (names_file) {
+        if (names_file) {
+            res = list_versions_folder(&cfg, entry, &where, &exec, &ctx.items, &ctx.count, err_msg,
+                                       _countof(err_msg));
+        }
+        /* "<file>\" of a file deleted since: the folder of its versions, if it has any */
+        if (res == RCLONE_ERR_PATH_NOT_FOUND && !names_file && where.level == WFX_PATH_REMOTE &&
+            where.version_at[0] == L'\0' && last_component(where.subpath)) {
+            WCHAR versions_err[512];
+            WIN32_FIND_DATAW* items = NULL;
+            size_t count            = 0;
+            if (list_versions_folder(&cfg, entry, &where, &exec, &items, &count, versions_err,
+                                     _countof(versions_err)) == RCLONE_OK && count > 0) {
+                res        = RCLONE_OK;
+                names_file = TRUE;
+                ctx.items  = items;
+                ctx.count  = count;
+            } else {
+                free(items);
+            }
+        }
+    } else {
         res = list_versions_folder(&cfg, entry, &where, &exec, &ctx.items, &ctx.count, err_msg, _countof(err_msg));
     }
     if (res != RCLONE_OK) {
@@ -2511,7 +3082,42 @@ typedef struct {
     WfxCopyProgressContext* progress;
     const VersionName* version; /* What the name may be */
     const WCHAR* file_subpath;  /* For a version: the file's path below the remote */
+    BOOL deleted;               /* A file of "<remote> [deleted]": its latest earlier version */
 } GetFileContext;
+
+/*
+ * The latest earlier version of the deleted file `subpath` (*ticks, and *item for the copy:
+ * dated as stored); RCLONE_ERR_PATH_NOT_FOUND when it has none or is not deleted
+ */
+static RcloneResult latest_earlier_version(const ConfigCall* call, const WCHAR* remote, const WCHAR* subpath,
+                                           ULONGLONG* ticks, WIN32_FIND_DATAW* item) {
+    const WCHAR* file = NULL;
+    WCHAR* folder     = split_last(subpath, &file);
+    if (!folder) return RCLONE_ERR_PATH_NOT_FOUND;
+    RcloneVersion* list = NULL;
+    size_t count        = 0;
+    RcloneResult res = rclone_list_versions(call->cfg->rclone_path, call->access, remote, folder, file, FALSE,
+                                            call->exec, &list, &count, call->err, call->err_cap);
+    free(folder);
+    *ticks = 0;
+    for (size_t i = 0; res == RCLONE_OK && i < count; ++i) {
+        if (list[i].ticks == 0) { /* Not deleted (any longer) */
+            *ticks = 0;
+            break;
+        }
+        if (list[i].ticks > *ticks) {
+            *ticks = list[i].ticks;
+            *item  = list[i].find;
+        }
+    }
+    free(list);
+    if (res == RCLONE_OK && *ticks == 0) {
+        _snwprintf_s(call->err, call->err_cap, _TRUNCATE, L"%ls:%ls is no deleted file with an earlier version",
+                     remote, subpath);
+        res = RCLONE_ERR_PATH_NOT_FOUND;
+    }
+    return res;
+}
 
 /*
  * Copies the file: only once it is known to be one, from the listing Total Commander just showed
@@ -2522,6 +3128,9 @@ typedef struct {
  * (--s3-version-at, the end of its millisecond; the latest: as it is now). It is one when listed
  * in that folder lately, else when its name is a version's and the folder is a file (lsjson --stat
  * as the path stands); the remote lists versions (FsGetFileW checked).
+ *
+ * A file of "<remote> [deleted]" is its latest earlier version: the time listed with it, else
+ * listed again (latest_earlier_version).
  */
 static RcloneResult get_file_operation(const ConfigCall* call, void* ctx_ptr) {
     GetFileContext* ctx     = (GetFileContext*)ctx_ptr;
@@ -2553,6 +3162,21 @@ static RcloneResult get_file_operation(const ConfigCall* call, void* ctx_ptr) {
             item  = v->item;
             known = TRUE;
         }
+    } else if (ctx->deleted) {
+        ULONGLONG ticks = 0;
+        if (v->listed && !v->in_versions && (v->item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            ticks                = filetime_ticks(&v->item.ftCreationTime);
+            item                 = v->item;
+            item.ftLastWriteTime = item.ftCreationTime; /* The copy is dated as the version was stored */
+        } else {
+            RcloneResult res = latest_earlier_version(call, ctx->where->remote, subpath, &ticks, &item);
+            if (res != RCLONE_OK) return res;
+        }
+        if (ticks == 0 || !format_version_at(ticks, options.version_at, _countof(options.version_at))) {
+            return RCLONE_ERR_INVALID_ARG;
+        }
+        access.options = &options;
+        known          = TRUE;
     } else if (v->listed && !v->in_versions) { /* Listed in its folder as an ordinary entry */
         item  = v->item;
         known = TRUE;
@@ -2639,13 +3263,22 @@ int __stdcall FsGetFileW(WCHAR* RemoteName, WCHAR* LocalName, int CopyFlags, Rem
     if (version.candidate) file_subpath = split_last(where.subpath, &name);
     if (!file_subpath) version.candidate = FALSE;
     GetFileContext ctx = {&where, RemoteName, LocalName, (CopyFlags & FS_COPYFLAGS_OVERWRITE) != 0, &prog_ctx,
-                          &version, file_subpath};
+                          &version, file_subpath, where.deleted};
     WCHAR err_msg[512];
     RcloneResult res = check_as_of(&cfg, entry, &where, &exec, err_msg, _countof(err_msg));
     if (res == RCLONE_OK && version.candidate && !version.listed) {
         BOOL offered = FALSE; /* A version's name copies a version only where versions are listed */
-        res = versions_offered(&cfg, entry, where.remote, &exec, &offered, err_msg, _countof(err_msg));
+        res = versions_offered(&cfg, entry, where.remote, &exec, &offered, NULL, err_msg, _countof(err_msg));
         version.candidate = offered;
+    }
+    if (res == RCLONE_OK && version.candidate && version.marker && (!version.listed || version.in_versions)) {
+        log_write(L"Copy %ls refused: a deletion marker", RemoteName);
+        report_plugin_error(entry->alias, L"This is when the file was deleted (a deletion marker): it holds no "
+                                          L"data. Copy the version before it.");
+        free(file_subpath);
+        version_name_free(&version);
+        config_free(&cfg);
+        return FS_FILE_NOTSUPPORTED;
     }
     if (res == RCLONE_OK) {
         res = run_with_password(&cfg, entry, where.remote, where.version_at, &exec, get_file_operation, &ctx, err_msg,

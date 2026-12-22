@@ -1,12 +1,13 @@
 #pragma once
 #include <windows.h>
 #include <stddef.h>
+#include "listing.h"
 
 /*
  * Runs rclone.exe for the plugin: the only code that starts it. Every command is one of a fixed
  * set that reads and never writes a remote (rclone_read_version, rclone_list_remotes,
- * rclone_remote_type, rclone_list_folder, rclone_list_versions, rclone_stat, rclone_bucket_versioning,
- * rclone_copy_file); no function takes rclone arguments from its caller, so nothing in the plugin
+ * rclone_remote_type, rclone_list_folder, rclone_list_versions, rclone_stat, rclone_stat_details,
+ * rclone_size, rclone_about, rclone_bucket_versioning, rclone_copy_file); no function takes rclone arguments from its caller, so nothing in the plugin
  * can make rclone change a remote.
  */
 
@@ -82,6 +83,9 @@ struct RcloneOptions {
                                                   they were then; empty: now */
     BOOL versions; /* --s3-versions --b2-versions: earlier versions listed too (never with version_at,
                       which rclone refuses; rclone_list_versions sets it) */
+    BOOL versions_deleted; /* --s3-version-deleted: with `versions` only (refused otherwise), S3's
+                              deletion markers listed as versions of size 0. As of a time rclone
+                              would list a file deleted then as an empty one: never with version_at. */
 };
 
 /* Polled about every 100 ms while rclone runs; TRUE stops it (RCLONE_ERR_CANCELLED) */
@@ -223,7 +227,9 @@ RcloneResult rclone_bucket_versioning(
 /* One version of a file (rclone_list_versions) */
 typedef struct {
     WIN32_FIND_DATAW find; /* As rclone_list_folder lists it, the file's own name in cFileName */
-    ULONGLONG ticks;       /* When the version was stored (FILETIME ticks, UTC); 0: the latest version */
+    ULONGLONG ticks;       /* When the version was stored (FILETIME ticks, UTC); 0: the latest version
+                              (and a folder) */
+    BOOL deleted;          /* A deletion marker (S3): the file was deleted at `ticks` */
 } RcloneVersion;
 
 /*
@@ -234,6 +240,14 @@ typedef struct {
  * HEAD request). Only entries listing_version_of() takes for `file_name` are kept, in rclone's
  * order; *out_items (free()) is NULL when there are none. A remote of another type lists no
  * earlier versions, only the latest.
+ *
+ * `file_name` NULL: every entry of the folder, each file's versions under the file's own name
+ * (listing_version_split) and its folders (ticks 0).
+ *
+ * `with_deleted` (S3): the same listing again with --s3-version-deleted, and the entries only that
+ * one has - earlier versions of size 0 - appended as deletion markers (RcloneVersion.deleted).
+ * rclone shows a marker as an empty version; a listing without them tells them apart. A version
+ * of size 0 stored between the two listings would be taken for a marker.
  */
 RcloneResult rclone_list_versions(
     const WCHAR* rclone_exe,
@@ -241,6 +255,7 @@ RcloneResult rclone_list_versions(
     const WCHAR* remote,
     const WCHAR* folder,
     const WCHAR* file_name,
+    BOOL with_deleted,
     const RcloneExecOptions* options,
     RcloneVersion** out_items,
     size_t* out_count,
@@ -278,6 +293,65 @@ RcloneResult rclone_stat(
     const WCHAR* subpath,
     const RcloneExecOptions* options,
     WIN32_FIND_DATAW* out_item,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+);
+
+/* Upper bound of rclone_stat_details's text, terminator included */
+#define RCLONE_DETAILS_BYTES (16u * 1024u)
+
+/*
+ * What `subpath` of `remote` is, with what the remote stores about it: `rclone lsjson --stat
+ * --metadata [--hash] -- <remote>:<subpath>`, as listing_format_details() writes it (UTF-8 lines)
+ * into `out_text` (`text_capacity` bytes, RCLONE_DETAILS_BYTES is enough). `hashes` only where the
+ * remote stores them: elsewhere (local disks, SFTP) rclone would read the whole file to compute them.
+ */
+RcloneResult rclone_stat_details(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const WCHAR* remote,
+    const WCHAR* subpath,
+    BOOL hashes,
+    const RcloneExecOptions* options,
+    char* out_text,
+    size_t text_capacity,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+);
+
+/* What `rclone size` counts */
+typedef struct {
+    ULONGLONG count;    /* Files */
+    ULONGLONG bytes;    /* Their size */
+    ULONGLONG sizeless; /* Files of unknown size (Google Docs...), not in `bytes` */
+} RcloneSize;
+
+/*
+ * The files below the folder `subpath` of `remote` and their size: `rclone size --json --
+ * <remote>:<subpath>`, which lists every folder below it (as long as that takes; the run's
+ * options apply, version_at too: the size as of that time).
+ */
+RcloneResult rclone_size(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const WCHAR* remote,
+    const WCHAR* subpath,
+    const RcloneExecOptions* options,
+    RcloneSize* out_size,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+);
+
+/*
+ * The space of `remote` as the remote tells it (quota, used, free...): `rclone about --json --
+ * <remote>:`. Many remotes (S3, B2) tell nothing: rclone fails, saying so.
+ */
+RcloneResult rclone_about(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const WCHAR* remote,
+    const RcloneExecOptions* options,
+    ListingAbout* out_about,
     WCHAR* out_error_msg,
     size_t err_capacity
 );

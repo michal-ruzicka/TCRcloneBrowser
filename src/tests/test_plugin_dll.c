@@ -472,10 +472,13 @@ static int execute(const Plugin* p, WCHAR* remote, const WCHAR* verb) {
 typedef struct {
     const WCHAR* caption;
     const WCHAR* time; /* NULL: as proposed */
-    WORD button;       /* IDCANCEL ("Close"), 1002 ("Copy to clipboard"), 1003 ("Go to folder") or 1007 ("File
-                          versions") */
+    WORD button;       /* IDCANCEL ("Close"), 1002 ("Copy to clipboard"), 1003 ("Go to folder"), 1007 ("File
+                          versions") or 1011 ("Deleted files") */
     DWORD wait_ms;
-    BOOL found, go_enabled, versions_enabled;
+    WORD steps[4];               /* Pressed first, in turn ("Size" 1009, "Space" 1010), each then waiting for... */
+    const WCHAR* steps_wait[4];  /* ...this text in the details (up to 15 s); cleared after each dialog */
+    BOOL shown, found, go_enabled, versions_enabled, deleted_enabled, size_enabled, time_enabled;
+    WCHAR details[8192];
     WCHAR initial[64];
     WCHAR path[MAX_PATH * 2];
     WCHAR note[640];
@@ -499,6 +502,19 @@ static DWORD WINAPI answer_dialog(LPVOID param) {
             GetDlgItemTextW(dlg, 1006, a->note, _countof(a->note));
             a->go_enabled = IsWindowEnabled(GetDlgItem(dlg, 1003));
             a->versions_enabled = IsWindowEnabled(GetDlgItem(dlg, 1007));
+            a->deleted_enabled  = IsWindowEnabled(GetDlgItem(dlg, 1011));
+            a->size_enabled     = IsWindowEnabled(GetDlgItem(dlg, 1009));
+            a->time_enabled     = IsWindowEnabled(GetDlgItem(dlg, 1004));
+            a->shown            = TRUE;
+            for (int i = 0; i < 4 && a->steps[i] != 0; ++i) {
+                PostMessageW(dlg, WM_COMMAND, MAKEWPARAM(a->steps[i], BN_CLICKED), 0);
+                for (DWORD w = 0; a->steps_wait[i] && w < 15000; w += 20) {
+                    GetDlgItemTextW(dlg, 1008, a->details, _countof(a->details));
+                    if (wcsstr(a->details, a->steps_wait[i])) break;
+                    Sleep(20);
+                }
+            }
+            GetDlgItemTextW(dlg, 1008, a->details, _countof(a->details));
             PostMessageW(dlg, WM_COMMAND, MAKEWPARAM(a->button, BN_CLICKED), 0);
             return 0;
         }
@@ -562,8 +578,9 @@ static int properties_with_dialog(const Plugin* p, HWND main_win, const WCHAR* r
     static WCHAR name[MAX_PATH * 2];
     WCHAR properties[] = L"properties";
     wcscpy_s(name, _countof(name), remote);
-    a->found = a->go_enabled = a->versions_enabled = FALSE;
-    a->initial[0] = a->path[0] = a->note[0] = L'\0';
+    a->shown = a->found = a->go_enabled = a->versions_enabled = FALSE;
+    a->deleted_enabled = a->size_enabled = a->time_enabled = FALSE;
+    a->initial[0] = a->path[0] = a->note[0] = a->details[0] = L'\0';
     a->default_id = a->focus_id = 0;
     if (a->wait_ms == 0) a->wait_ms = 10000;
     HANDLE t = CreateThread(NULL, 0, answer_dialog, a, 0, NULL);
@@ -572,6 +589,8 @@ static int properties_with_dialog(const Plugin* p, HWND main_win, const WCHAR* r
         WaitForSingleObject(t, INFINITE);
         CloseHandle(t);
     }
+    memset(a->steps, 0, sizeof(a->steps));
+    for (size_t i = 0; i < _countof(a->steps_wait); ++i) a->steps_wait[i] = NULL; /* memset: MSVC C4090 */
     return rc;
 }
 
@@ -1273,9 +1292,12 @@ static void fake_versions(FakeSetup* s, HWND total_cmd) {
     const Plugin* p = &s->p;
     static WCHAR names[2048], expected[MAX_PATH * 2], got[MAX_PATH * 2], path[MAX_PATH * 2];
     static DialogAnswer answer;
-    WCHAR root[] = L"\\", newer[64], older[64], typed[64], folder_label[64];
+    WCHAR root[] = L"\\", newer[64], older[64], typed[64], folder_label[64], marker[64], before_marker[64];
     DWORD error = 0;
     SYSTEMTIME newer_utc = {2026, 12, 2, 1, 12, 0, 0, 250}, older_utc = {2026, 7, 3, 1, 9, 0, 0, 0};
+    SYSTEMTIME marker_utc = {2026, 11, 5, 20, 0, 0, 0, 0}, before_marker_utc = {2026, 11, 4, 19, 23, 59, 59, 999};
+    local_label(&marker_utc, FALSE, TRUE, marker, _countof(marker));
+    local_label(&before_marker_utc, TRUE, TRUE, before_marker, _countof(before_marker));
     local_label(&newer_utc, FALSE, TRUE, newer, _countof(newer));
     local_label(&older_utc, FALSE, TRUE, older, _countof(older));
     local_label(&newer_utc, TRUE, TRUE, typed, _countof(typed));
@@ -1286,15 +1308,20 @@ static void fake_versions(FakeSetup* s, HWND total_cmd) {
 
     EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\vers", names, _countof(names), NULL) == 2, "A folder of an S3 remote");
     int runs = count_lines(s->rclone_log);
-    swprintf_s(expected, _countof(expected), L"latest report.docx|%ls report.docx|%ls report.docx|", newer, older);
-    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\vers\\report.docx\\", names, _countof(names), NULL) == 3 &&
+    swprintf_s(expected, _countof(expected), L"latest report.docx|%ls report.docx|%ls report.docx|%ls (deleted) report.docx|",
+               newer, older, marker);
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\vers\\report.docx\\", names, _countof(names), NULL) == 4 &&
                     wcscmp(names, expected) == 0,
-                "A file's path with '\\': its versions, named by the time they were stored, to the millisecond");
-    EXPECT_TRUE(count_lines(s->rclone_log) == runs + 2 && count_in_file(s->rclone_log, "|listremotes|") >= 1 &&
+                "A file's path with '\\': its versions, named by the time they were stored, to the millisecond, and "
+                "when it was deleted (and stored again)");
+    EXPECT_TRUE(count_lines(s->rclone_log) == runs + 3 && count_in_file(s->rclone_log, "|listremotes|") >= 1 &&
                     count_in_file(s->rclone_log, "|--use-server-modtime|--s3-versions|--b2-versions|lsjson|--no-mimetype|"
                                                  "--|fk:vers\n") == 1 &&
+                    count_in_file(s->rclone_log, "|--use-server-modtime|--s3-versions|--b2-versions|--s3-version-deleted|"
+                                                 "lsjson|--no-mimetype|--|fk:vers\n") == 1 &&
                     count_in_file(s->rclone_log, "fk:vers/report.docx") == 0,
-                "...the remote's type, then one lsjson --s3-versions of the folder (the file known from its listing)");
+                "...the remote's type, then lsjson --s3-versions of the folder without and with deletion markers (the "
+                "file known from its listing)");
     WIN32_FIND_DATAW item;
     swprintf_s(path, _countof(path), L"\\Plain\\fk\\vers\\report.docx\\%ls report.docx", newer);
     EXPECT_TRUE(find_entry(p, L"\\Plain\\fk\\vers\\report.docx", wcsrchr(path, L'\\') + 1, &item) &&
@@ -1318,14 +1345,15 @@ static void fake_versions(FakeSetup* s, HWND total_cmd) {
                     file_is(s->local, "2026-12-01T12:00:00.250999999Z") &&
                     count_in_file(s->rclone_log, "|lsjson|--stat|--no-mimetype|--|fk:vers/report.docx\n") >= 1,
                 "A version not listed lately: copied once its file is known to be one");
-    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\vers\\other.txt", names, _countof(names), NULL) == 2 &&
-                    wcsncmp(names, folder_label, 10) == 0 && wcsstr(names, L"|latest other.txt|") != NULL,
-                "A file's versions listed without the folder's listing");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\vers\\other.txt", names, _countof(names), NULL) == 3 &&
+                    wcsncmp(names, L"2026-06-01 ", 11) == 0 && wcsstr(names, L"|latest other.txt|") != NULL &&
+                    wcsstr(names, L"(deleted)") == NULL,
+                "A file's versions listed without the folder's listing; an empty version is no deletion");
 
     /* Alt+Enter: on a file "File versions", on a version its time */
     reset_callbacks(1);
     g_copydata.count = 0;
-    answer.caption   = L"fk as of";
+    answer.caption   = L"fk properties";
     answer.time      = NULL;
     answer.button    = 1007;
     answer.wait_ms   = 10000;
@@ -1351,7 +1379,7 @@ static void fake_versions(FakeSetup* s, HWND total_cmd) {
     EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk\\vers", &answer) == FS_EXEC_OK && answer.found &&
                     !answer.versions_enabled,
                 "On a folder: no File versions");
-    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\vers\\report.docx", names, _countof(names), NULL) == 3,
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\vers\\report.docx", names, _countof(names), NULL) == 4,
                 "The versions listed");
     swprintf_s(path, _countof(path), L"\\Plain\\fk\\vers\\report.docx\\%ls report.docx", newer);
     EXPECT_TRUE(properties_with_dialog(p, total_cmd, path, &answer) == FS_EXEC_OK && answer.found &&
@@ -1363,6 +1391,97 @@ static void fake_versions(FakeSetup* s, HWND total_cmd) {
                     count_in_file(s->rclone_log, "|--s3-version-at|2026-12-01T12:00:00.250999999Z|--b2-version-at|"
                                                  "2026-12-01T12:00:00.250999999Z|lsjson|--no-mimetype|--|fk:vers\n") == 1,
                 "...which lists with the version's time");
+
+    /* A deletion marker: no data to copy; Alt+Enter proposes the moment before */
+    reset_callbacks(1);
+    swprintf_s(path, _countof(path), L"\\Plain\\fk\\vers\\report.docx\\%ls (deleted) report.docx", marker);
+    int cats = count_in_file(s->rclone_log, "|cat|");
+    EXPECT_TRUE(get_file(p, path, s->local, FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_NOTSUPPORTED &&
+                    g_e2e_msg_dialogs == 1 && wcsstr(g_e2e_last_msg, L"deletion marker") &&
+                    count_in_file(s->rclone_log, "|cat|") == cats,
+                "A deletion marker is not copied, and the user is told why");
+    EXPECT_TRUE(properties_with_dialog(p, total_cmd, path, &answer) == FS_EXEC_OK && answer.found &&
+                    wcscmp(answer.initial, before_marker) == 0 &&
+                    wcsstr(answer.details, L"Deletion marker: the file was deleted at ") != NULL,
+                "Alt+Enter on it: the moment before the deletion proposed");
+
+    /* The details of a file of an S3 remote: hashes too */
+    int details_runs = count_in_file(s->rclone_log, "|lsjson|--stat|--metadata|--hash|--|fk:vers/report.docx\n");
+    EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk\\vers\\report.docx", &answer) == FS_EXEC_OK &&
+                    wcsstr(answer.details, L"Hash md5: 5d41402abc4b2a76b9719d911017c592\r\n") &&
+                    wcsstr(answer.details, L"Storage class: STANDARD\r\n") &&
+                    wcsstr(answer.details, L"  x-amz-meta-note: line1?line2?gnp.exe\r\n"),
+                "The details of a file of an S3 remote: its hash, storage class and metadata, made safe to show");
+    EXPECT_TRUE(count_in_file(s->rclone_log, "|lsjson|--stat|--metadata|--hash|--|fk:vers/report.docx\n") ==
+                    details_runs + 1,
+                "...lsjson --stat --metadata --hash");
+    swprintf_s(path, _countof(path), L"\\Plain\\fk\\vers\\report.docx\\%ls report.docx", newer);
+    static const char version_details[] = "|--s3-version-at|2026-12-01T12:00:00.250999999Z|--b2-version-at|"
+                                          "2026-12-01T12:00:00.250999999Z|lsjson|--stat|--metadata|--hash|--|"
+                                          "fk:vers/report.docx\n";
+    details_runs = count_in_file(s->rclone_log, version_details);
+    EXPECT_TRUE(properties_with_dialog(p, total_cmd, path, &answer) == FS_EXEC_OK &&
+                    wcsstr(answer.details, L"Version stored at ") == answer.details &&
+                    count_in_file(s->rclone_log, version_details) == details_runs + 1,
+                "...of a version: the file as of the version's time");
+
+    /* The deleted files of a folder: "Deleted files", "<remote> [deleted]" */
+    g_copydata.count = 0;
+    answer.button    = 1011;
+    EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk\\vers", &answer) == FS_EXEC_OK &&
+                    answer.deleted_enabled && answer.size_enabled,
+                "Alt+Enter on a folder of an S3 remote: Deleted files offered");
+    pump_messages(300);
+    EXPECT_TRUE(g_copydata.count == 1 && copydata_path(got, _countof(got)) &&
+                    wcscmp(got, L"\\\\\\TCRcloneBrowser\\Plain\\fk [deleted]\\vers\\") == 0,
+                "...going to the folder's deleted files");
+    answer.button = IDCANCEL;
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [deleted]\\vers", names, _countof(names), NULL) == 3 &&
+                    wcscmp(names, L"gone.txt|olddir|report-v2026-10-01-000000-000.docx|") == 0,
+                "Listed: the files without a latest version, and every folder (also one of deleted files only)");
+    WIN32_FIND_DATAW gone;
+    FILETIME deleted_ft = {0, 0}, stored_ft = {0, 0};
+    SYSTEMTIME deleted_utc = {2026, 11, 0, 15, 10, 0, 0, 500}, stored_utc = {2026, 11, 0, 1, 8, 0, 0, 0};
+    SystemTimeToFileTime(&deleted_utc, &deleted_ft);
+    SystemTimeToFileTime(&stored_utc, &stored_ft);
+    EXPECT_TRUE(find_entry(p, L"\\Plain\\fk [deleted]\\vers", L"gone.txt", &gone) && gone.nFileSizeLow == 7 &&
+                    CompareFileTime(&gone.ftLastWriteTime, &deleted_ft) == 0,
+                "...a deleted file as its last version, dated when it was deleted");
+    EXPECT_TRUE(get_file(p, L"\\Plain\\fk [deleted]\\vers\\gone.txt", s->local, FS_COPYFLAGS_OVERWRITE, &gone) ==
+                        FS_FILE_OK &&
+                    file_is(s->local, "2026-11-01T08:00:00.000999999Z"),
+                "...copied as its last version");
+    WIN32_FILE_ATTRIBUTE_DATA local_attr;
+    EXPECT_TRUE(GetFileAttributesExW(s->local, GetFileExInfoStandard, &local_attr) &&
+                    CompareFileTime(&local_attr.ftLastWriteTime, &stored_ft) == 0,
+                "...dated when that version was stored");
+    answer.button = 1007;
+    g_copydata.count = 0;
+    EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk [deleted]\\vers\\gone.txt", &answer) ==
+                        FS_EXEC_OK &&
+                    answer.versions_enabled && !answer.deleted_enabled &&
+                    wcsstr(answer.details, L"Deleted file fk:vers\\gone.txt\r\nDeleted: 2026-11-15 ") &&
+                    wcsncmp(answer.initial, L"2026-11-01 ", 11) == 0,
+                "Alt+Enter on it: when it was deleted, the time of its last version proposed");
+    pump_messages(300);
+    EXPECT_TRUE(g_copydata.count == 1 && copydata_path(got, _countof(got)) &&
+                    wcscmp(got, L"\\\\\\TCRcloneBrowser\\Plain\\fk\\vers\\gone.txt\\") == 0,
+                "...File versions goes to its versions");
+    answer.button = IDCANCEL;
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\vers\\gone.txt\\", names, _countof(names), NULL) == 3 &&
+                    wcsstr(names, L"(deleted) gone.txt|") != NULL && wcsstr(names, L"latest") == NULL,
+                "The versions of a file deleted since: listed though it is not there");
+    EXPECT_TRUE(s->p.disconnect_w(root) || TRUE, "Listings dropped");
+    EXPECT_TRUE(get_file(p, L"\\Plain\\fk [deleted]\\vers\\gone.txt", s->local, FS_COPYFLAGS_OVERWRITE, NULL) ==
+                        FS_FILE_OK &&
+                    file_is(s->local, "2026-11-01T08:00:00.000999999Z"),
+                "A deleted file not listed lately: its versions listed, the last one copied");
+    EXPECT_TRUE(get_file(p, L"\\Plain\\fk [deleted]\\vers\\report.docx", s->local, FS_COPYFLAGS_OVERWRITE, NULL) !=
+                    FS_FILE_OK,
+                "...a file that is there is no deleted one");
+    EXPECT_TRUE(count_in_file(s->rclone_log, "--s3-version-deleted|--s3-version-at") == 0 &&
+                    count_in_file(s->rclone_log, "--s3-version-at|--s3-version-deleted") == 0,
+                "Deletion markers never asked for as of a time");
 
     /* A remote of another type lists no versions; a version's name then is an ordinary path */
     SetEnvironmentVariableW(L"FAKE_RCLONE_F_TYPE", NULL);
@@ -1412,13 +1531,53 @@ static void fake_as_of(FakeSetup* s) {
                     list_names(p, L"\\Plain\\f[2026-12-01 12.00.00]", names, _countof(names), &error) == -1 &&
                     list_names(p, L"\\Plain\\fk [2026-12-01 12:00:00]", names, _countof(names), &error) == -1,
                 "A label that is no time names no folder");
-    answer.caption = L"fk as of";
+    answer.caption = L"fk properties";
     answer.button  = IDCANCEL;
     answer.time    = NULL;
     answer.wait_ms = 1500;
-    EXPECT_TRUE(properties_with_dialog(p, NULL, L"\\Plain\\fk\\dir", &answer) == FS_EXEC_OK && !answer.found &&
-                    g_e2e_msg_dialogs == 1 && wcsstr(g_e2e_last_msg, L"only of S3 and B2"),
-                "Alt+Enter on a remote of type local: a message, no dialog");
+    answer.steps[0]      = 1009;
+    answer.steps_wait[0] = L"counted in";
+    answer.steps[1]      = 1010;
+    answer.steps_wait[1] = L"Free:";
+    EXPECT_TRUE(properties_with_dialog(p, NULL, L"\\Plain\\fk\\dir", &answer) == FS_EXEC_OK && answer.shown &&
+                    !answer.found && g_e2e_msg_dialogs == 0 && wcsstr(answer.note, L"only of S3 and B2") &&
+                    !answer.time_enabled && !answer.go_enabled && !answer.deleted_enabled && answer.size_enabled &&
+                    answer.default_id == IDCANCEL,
+                "Alt+Enter on a folder of a remote of type local: its properties, the note saying why it is not "
+                "offered as of a time");
+    EXPECT_TRUE(wcsstr(answer.details, L"Folder fk:dir\r\n") != NULL &&
+                    wcsstr(answer.details, L"Size of fk:\\dir:\r\n  3 files, 12345 bytes (12.1 KiB)\r\n"
+                                           L"  1 of them of unknown size, not counted") != NULL &&
+                    wcsstr(answer.details, L"Space of fk:\r\n  Total: 1099511627776 bytes (1.00 TiB)\r\n"
+                                           L"  Used: 1073741824 bytes (1.00 GiB)\r\n  Free: ") != NULL,
+                "...Size and Space read on a worker and added to the details");
+    EXPECT_TRUE(count_in_file(s->rclone_log, "|size|--json|--|fk:dir\n") == 1 &&
+                    count_in_file(s->rclone_log, "|about|--json|--|fk:\n") == 1,
+                "...rclone size of the folder and rclone about of the remote");
+    answer.steps[0]      = 1009;
+    answer.steps_wait[0] = L"(rclone size)...";
+    answer.steps[1]      = 1009;
+    answer.steps_wait[1] = L"stopped after";
+    ULONGLONG started    = GetTickCount64();
+    EXPECT_TRUE(properties_with_dialog(p, NULL, L"\\Plain\\fk\\slowdir", &answer) == FS_EXEC_OK &&
+                    wcsstr(answer.details, L"Size of fk:\\slowdir: stopped after") != NULL &&
+                    GetTickCount64() - started < 10000,
+                "...its button stops a long count");
+    answer.steps[0]      = 1010;
+    answer.steps_wait[0] = L"(rclone about)...";
+    started              = GetTickCount64();
+    EXPECT_TRUE(properties_with_dialog(p, NULL, L"\\Plain\\fk\\dir\\a.txt", &answer) == FS_EXEC_OK &&
+                    !answer.size_enabled && wcsstr(answer.details, L"Name: a.txt\r\nType: file\r\nSize: 5 bytes\r\n") &&
+                    wcsstr(answer.details, L"(No hashes: a remote of type local") && !wcsstr(answer.details, L"Hash md5") &&
+                    GetTickCount64() - started < 10000,
+                "On a file: its details, no hashes from a local disk; closed while Space runs");
+    EXPECT_TRUE(count_in_file(s->rclone_log, "|lsjson|--stat|--metadata|--|fk:dir/a.txt\n") == 1,
+                "...read with lsjson --stat --metadata");
+    reset_callbacks(1);
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [deleted]\\vers", names, _countof(names), &error) == -1 &&
+                    error == ERROR_PATH_NOT_FOUND && g_e2e_msg_dialogs == 1 &&
+                    wcsstr(g_e2e_last_msg, L"Deleted files are listed only on S3 and B2"),
+                "No deleted files of a remote of type local, and the user is told why");
 
     /* Type s3: offered without VersionAt; Alt+Enter in a bucket reads its versioning */
     EXPECT_TRUE(s->p.disconnect_w(root) || TRUE, "Remembered types dropped");

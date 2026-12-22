@@ -820,6 +820,10 @@ static BOOL format_options(const RcloneOptions* o, WCHAR* out, size_t cap) {
         APPEND_OPTION(L"--s3-version-at %ls --b2-version-at %ls ", o->version_at, o->version_at);
     }
     if (o->versions) APPEND_OPTION(L"--s3-versions --b2-versions ");
+    if (o->versions_deleted) {
+        if (!o->versions) return FALSE;
+        APPEND_OPTION(L"--s3-version-deleted ");
+    }
 #undef APPEND_OPTION
     return TRUE;
 }
@@ -1179,7 +1183,7 @@ RcloneResult rclone_list_folder(
 
 typedef struct {
     ListingStream stream;
-    const char* file; /* UTF-8 */
+    const char* file; /* UTF-8; NULL: every entry of the folder */
     RcloneVersion* items;
     size_t count, cap;
 } ListVersionsState;
@@ -1189,13 +1193,22 @@ static RcloneResult list_versions_line(const char* line, size_t len, void* ctx) 
     ListingItem item;
     ListingStatus s = listing_stream_line(&st->stream, line, len, &item);
     if (s == LISTING_BAD_JSON) return RCLONE_ERR_JSON_PARSE;
-    if (s == LISTING_SKIP || item.is_dir) return RCLONE_OK;
+    if (s == LISTING_SKIP || (item.is_dir && st->file)) return RCLONE_OK;
     uint64_t ticks = 0;
-    if (listing_version_of(item.name, st->file, &ticks) == LISTING_VERSION_NONE) return RCLONE_OK;
+    char base[LISTING_NAME_BYTES];
+    if (st->file) {
+        if (listing_version_of(item.name, st->file, &ticks) == LISTING_VERSION_NONE) return RCLONE_OK;
+        strcpy_s(base, sizeof(base), st->file);
+    } else if (item.is_dir) {
+        strcpy_s(base, sizeof(base), item.name);
+    } else if (listing_version_split(item.name, base, sizeof(base), &ticks) == LISTING_VERSION_NONE ||
+               !listing_name_usable(base, strlen(base))) {
+        return RCLONE_OK;
+    }
     RcloneVersion v;
     memset(&v, 0, sizeof(v));
     if (!item_to_find_data(&item, &v.find)) return RCLONE_OK;
-    utf8_to_wide_trunc(st->file, v.find.cFileName, MAX_PATH);
+    utf8_to_wide_trunc(base, v.find.cFileName, MAX_PATH);
     v.ticks = ticks;
     if (st->count >= RCLONE_MAX_FOLDER_ENTRIES) return RCLONE_ERR_TOO_MANY;
     if (st->count >= st->cap) {
@@ -1209,12 +1222,98 @@ static RcloneResult list_versions_line(const char* line, size_t len, void* ctx) 
     return RCLONE_OK;
 }
 
+/* One `lsjson` of `target` with versions (and deletion markers when `deleted`) into `st` */
+static RcloneResult run_versions_listing(const WCHAR* rclone_exe, const RcloneAccess* access, const WCHAR* target,
+                                         BOOL deleted, const RcloneExecOptions* options, ListVersionsState* st,
+                                         WCHAR* out_error_msg, size_t err_capacity) {
+    /* The run's options, listing versions instead of as of a time, with the server's times */
+    RcloneOptions run_options;
+    memset(&run_options, 0, sizeof(run_options));
+    run_options.low_level_retries = -1;
+    if (access->options) run_options = *access->options;
+    run_options.version_at[0]    = L'\0';
+    run_options.versions         = TRUE;
+    run_options.versions_deleted = deleted;
+    run_options.server_modtime   = TRUE;
+    RcloneAccess run_access      = *access;
+    run_access.options           = &run_options;
+
+    WCHAR args[MAX_REMOTE_PATH * 2 + 64];
+    _snwprintf_s(args, _countof(args), _TRUNCATE, L"lsjson %ls--no-mimetype -- %ls", no_modtime_arg(&run_access),
+                 target);
+    listing_stream_init(&st->stream);
+    RcloneExecOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    if (options) opts = *options;
+    opts.line_proc = list_versions_line;
+    opts.line_ctx  = st;
+    RcloneCommandOutput cmd_out;
+    RcloneResult res = run_and_check(rclone_exe, &run_access, args, &opts, &cmd_out, out_error_msg, err_capacity);
+    if (res == RCLONE_OK) {
+        rclone_free_command_output(&cmd_out);
+        if (!listing_stream_complete(&st->stream)) res = RCLONE_ERR_JSON_PARSE;
+    }
+    return res;
+}
+
+/* Orders versions by name, then time (deletion markers found by bsearch) */
+static int compare_versions(const void* a, const void* b) {
+    const RcloneVersion* x = (const RcloneVersion*)a;
+    const RcloneVersion* y = (const RcloneVersion*)b;
+    int c = wcscmp(x->find.cFileName, y->find.cFileName);
+    if (c != 0) return c;
+    return x->ticks < y->ticks ? -1 : x->ticks > y->ticks ? 1 : 0;
+}
+
+/*
+ * Appends to `st` the deletion markers of `with_markers`, the same listing with
+ * --s3-version-deleted: its earlier versions of size 0 that `st` does not have
+ */
+static RcloneResult add_deletion_markers(ListVersionsState* st, const ListVersionsState* with_markers) {
+    RcloneVersion* sorted = NULL;
+    if (st->count > 0) {
+        sorted = (RcloneVersion*)malloc(st->count * sizeof(RcloneVersion));
+        if (!sorted) return RCLONE_ERR_OUT_OF_MEMORY;
+        memcpy(sorted, st->items, st->count * sizeof(RcloneVersion));
+        qsort(sorted, st->count, sizeof(RcloneVersion), compare_versions);
+    }
+    size_t known = st->count;
+    RcloneResult res = RCLONE_OK;
+    for (size_t i = 0; res == RCLONE_OK && i < with_markers->count; ++i) {
+        const RcloneVersion* m = &with_markers->items[i];
+        if (m->ticks == 0 || (m->find.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 || m->find.nFileSizeLow != 0 ||
+            m->find.nFileSizeHigh != 0 ||
+            (known > 0 && bsearch(m, sorted, known, sizeof(RcloneVersion), compare_versions))) {
+            continue;
+        }
+        if (st->count >= RCLONE_MAX_FOLDER_ENTRIES) {
+            res = RCLONE_ERR_TOO_MANY;
+        } else if (st->count >= st->cap) {
+            size_t new_cap   = st->cap ? st->cap * 2 : 16;
+            RcloneVersion* p = (RcloneVersion*)realloc(st->items, new_cap * sizeof(RcloneVersion));
+            if (!p) {
+                res = RCLONE_ERR_OUT_OF_MEMORY;
+                break;
+            }
+            st->items = p;
+            st->cap   = new_cap;
+        }
+        if (res == RCLONE_OK) {
+            st->items[st->count] = *m;
+            st->items[st->count++].deleted = TRUE;
+        }
+    }
+    free(sorted);
+    return res;
+}
+
 RcloneResult rclone_list_versions(
     const WCHAR* rclone_exe,
     const RcloneAccess* access,
     const WCHAR* remote,
     const WCHAR* folder,
     const WCHAR* file_name,
+    BOOL with_deleted,
     const RcloneExecOptions* options,
     RcloneVersion** out_items,
     size_t* out_count,
@@ -1222,51 +1321,33 @@ RcloneResult rclone_list_versions(
     size_t err_capacity
 ) {
     if (out_error_msg && err_capacity > 0) out_error_msg[0] = L'\0';
-    if (!rclone_exe || !access || !file_name || !out_items || !out_count) return RCLONE_ERR_INVALID_ARG;
+    if (!rclone_exe || !access || !out_items || !out_count) return RCLONE_ERR_INVALID_ARG;
     *out_items = NULL;
     *out_count = 0;
     char file[LISTING_NAME_BYTES];
-    if (file_name[0] == L'\0' || wcschr(file_name, L'\\') ||
-        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, file_name, -1, file, (int)sizeof(file), NULL, NULL) <= 0) {
+    if (file_name &&
+        (file_name[0] == L'\0' || wcschr(file_name, L'\\') ||
+         WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, file_name, -1, file, (int)sizeof(file), NULL, NULL) <= 0)) {
         return RCLONE_ERR_INVALID_ARG;
     }
     RcloneResult res = RCLONE_OK;
     WCHAR* target    = remote_argument(remote, folder, &res);
     if (!target) return res;
 
-    /* The run's options, listing versions instead of as of a time, with the server's times */
-    RcloneOptions run_options;
-    memset(&run_options, 0, sizeof(run_options));
-    run_options.low_level_retries = -1;
-    if (access->options) run_options = *access->options;
-    run_options.version_at[0]   = L'\0';
-    run_options.versions        = TRUE;
-    run_options.server_modtime  = TRUE;
-    RcloneAccess run_access     = *access;
-    run_access.options          = &run_options;
-
-    WCHAR args[MAX_REMOTE_PATH * 2 + 64];
-    _snwprintf_s(args, _countof(args), _TRUNCATE, L"lsjson %ls--no-mimetype -- %ls", no_modtime_arg(&run_access),
-                 target);
-    free(target);
-
-    ListVersionsState st;
+    ListVersionsState st, markers;
     memset(&st, 0, sizeof(st));
-    listing_stream_init(&st.stream);
-    st.file = file;
-    RcloneExecOptions opts;
-    memset(&opts, 0, sizeof(opts));
-    if (options) opts = *options;
-    opts.line_proc = list_versions_line;
-    opts.line_ctx  = &st;
-    RcloneCommandOutput cmd_out;
-    res = run_and_check(rclone_exe, &run_access, args, &opts, &cmd_out, out_error_msg, err_capacity);
-    if (res == RCLONE_OK) {
-        rclone_free_command_output(&cmd_out);
-        if (!listing_stream_complete(&st.stream)) res = RCLONE_ERR_JSON_PARSE;
+    memset(&markers, 0, sizeof(markers));
+    st.file      = file_name ? file : NULL;
+    markers.file = st.file;
+    res = run_versions_listing(rclone_exe, access, target, FALSE, options, &st, out_error_msg, err_capacity);
+    if (res == RCLONE_OK && with_deleted) {
+        res = run_versions_listing(rclone_exe, access, target, TRUE, options, &markers, out_error_msg, err_capacity);
+        if (res == RCLONE_OK) res = add_deletion_markers(&st, &markers);
     }
+    free(markers.items);
+    free(target);
     if (res == RCLONE_ERR_TOO_MANY && out_error_msg && err_capacity > 0) {
-        _snwprintf_s(out_error_msg, err_capacity, _TRUNCATE, L"The file has more than %u versions, more than the plugin lists.",
+        _snwprintf_s(out_error_msg, err_capacity, _TRUNCATE, L"More than %u versions, more than the plugin lists.",
                      (unsigned)RCLONE_MAX_FOLDER_ENTRIES);
     }
     if (res != RCLONE_OK) {
@@ -1314,6 +1395,100 @@ RcloneResult rclone_stat(
         return RCLONE_ERR_JSON_PARSE;
     }
     return item_to_find_data(&item, out_item) ? RCLONE_OK : RCLONE_ERR_JSON_PARSE;
+}
+
+/* The output of one command, read whole: what `size`, `about` and `lsjson --stat` print is small */
+#define SMALL_OUTPUT_MAX (256u * 1024u)
+
+RcloneResult rclone_stat_details(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const WCHAR* remote,
+    const WCHAR* subpath,
+    BOOL hashes,
+    const RcloneExecOptions* options,
+    char* out_text,
+    size_t text_capacity,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+) {
+    if (out_error_msg && err_capacity > 0) out_error_msg[0] = L'\0';
+    if (!rclone_exe || !access || !out_text || text_capacity == 0) return RCLONE_ERR_INVALID_ARG;
+    out_text[0]      = '\0';
+    RcloneResult res = RCLONE_OK;
+    WCHAR* target    = remote_argument(remote, subpath, &res);
+    if (!target) return res;
+    WCHAR args[MAX_REMOTE_PATH * 2 + 64];
+    _snwprintf_s(args, _countof(args), _TRUNCATE, L"lsjson --stat --metadata %ls%ls-- %ls", hashes ? L"--hash " : L"",
+                 no_modtime_arg(access), target);
+    free(target);
+    RcloneCommandOutput cmd_out;
+    res = run_and_check(rclone_exe, access, args, options, &cmd_out, out_error_msg, err_capacity);
+    if (res != RCLONE_OK) return res;
+    if (cmd_out.length > SMALL_OUTPUT_MAX ||
+        !listing_format_details(cmd_out.output, cmd_out.length, out_text, text_capacity)) {
+        res = RCLONE_ERR_JSON_PARSE;
+    }
+    rclone_free_command_output(&cmd_out);
+    return res;
+}
+
+RcloneResult rclone_size(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const WCHAR* remote,
+    const WCHAR* subpath,
+    const RcloneExecOptions* options,
+    RcloneSize* out_size,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+) {
+    if (out_error_msg && err_capacity > 0) out_error_msg[0] = L'\0';
+    if (!rclone_exe || !access || !out_size) return RCLONE_ERR_INVALID_ARG;
+    memset(out_size, 0, sizeof(*out_size));
+    RcloneResult res = RCLONE_OK;
+    WCHAR* target    = remote_argument(remote, subpath, &res);
+    if (!target) return res;
+    WCHAR args[MAX_REMOTE_PATH * 2 + 64];
+    _snwprintf_s(args, _countof(args), _TRUNCATE, L"size --json -- %ls", target);
+    free(target);
+    RcloneCommandOutput cmd_out;
+    res = run_and_check(rclone_exe, access, args, options, &cmd_out, out_error_msg, err_capacity);
+    if (res != RCLONE_OK) return res;
+    if (cmd_out.length > SMALL_OUTPUT_MAX ||
+        !listing_parse_size(cmd_out.output, cmd_out.length, &out_size->count, &out_size->bytes, &out_size->sizeless)) {
+        res = RCLONE_ERR_JSON_PARSE;
+    }
+    rclone_free_command_output(&cmd_out);
+    return res;
+}
+
+RcloneResult rclone_about(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const WCHAR* remote,
+    const RcloneExecOptions* options,
+    ListingAbout* out_about,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+) {
+    if (out_error_msg && err_capacity > 0) out_error_msg[0] = L'\0';
+    if (!rclone_exe || !access || !out_about) return RCLONE_ERR_INVALID_ARG;
+    listing_parse_about("", 0, out_about); /* Everything unknown */
+    RcloneResult res = RCLONE_OK;
+    WCHAR* target    = remote_argument(remote, L"", &res);
+    if (!target) return res;
+    WCHAR args[MAX_REMOTE_PATH + 64];
+    _snwprintf_s(args, _countof(args), _TRUNCATE, L"about --json -- %ls", target);
+    free(target);
+    RcloneCommandOutput cmd_out;
+    res = run_and_check(rclone_exe, access, args, options, &cmd_out, out_error_msg, err_capacity);
+    if (res != RCLONE_OK) return res;
+    if (cmd_out.length > SMALL_OUTPUT_MAX || !listing_parse_about(cmd_out.output, cmd_out.length, out_about)) {
+        res = RCLONE_ERR_JSON_PARSE;
+    }
+    rclone_free_command_output(&cmd_out);
+    return res;
 }
 
 /* ------------------------------------------------------------------------------------------ */

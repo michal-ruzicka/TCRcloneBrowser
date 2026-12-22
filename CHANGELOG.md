@@ -41,7 +41,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The versions of a file:** on a file, the dialog's `File versions` goes
   to `<file>\`, which lists every version of it (`--s3-versions`,
   `--b2-versions`) named by the time it was stored; view or copy one, or
-  `Alt+Enter` on it to see its folder as of that moment.
+  `Alt+Enter` on it to see its folder as of that moment. On S3 it also
+  lists when the file was deleted (`--s3-version-deleted`).
+- **Deleted files:** the dialog's `Deleted files` goes to
+  `<remote> [deleted]\<folder>`, which lists the files deleted from a folder,
+  dated when they were deleted, to copy their last version.
+- **Properties:** `Alt+Enter` inside any remote shows the details of a file
+  (`lsjson --stat --metadata`, hashes where the remote stores them), the
+  size of a folder (`rclone size`) and the space of the remote (`rclone
+  about`), the last two on request and stoppable.
 - **Google Drive settings** per alias: `DriveSkipGdocs`,
   `DriveSkipShortcuts`, `DriveSharedWithMe`, `DriveTrashedOnly`,
   `DriveExportFormats`. The INI only switches a fixed list of options; it

@@ -106,3 +106,37 @@ int listing_remote_name_valid(const char* name, size_t len);
  * whose own name ends that way is taken for a version, as rclone takes it.
  */
 int listing_version_of(const char* name, const char* file, uint64_t* ticks);
+
+/*
+ * listing_version_of() the other way round: the file `name` (UTF-8) is a version of. Writes the
+ * file's name to `base` (`cap` bytes) and returns LISTING_VERSION_OLDER with the version's time in
+ * *ticks, or LISTING_VERSION_LATEST with `name` itself when it has no version suffix;
+ * LISTING_VERSION_NONE when `base` is too small.
+ */
+int listing_version_split(const char* name, char* base, size_t cap, uint64_t* ticks);
+
+/*
+ * "1234567 bytes (1.18 MiB)" (binary units, as rclone counts) into `out`; returns its length, 0
+ * (and "") when `cap` is too small
+ */
+size_t listing_format_bytes(uint64_t bytes, char* out, size_t cap);
+
+/*
+ * The details of `rclone lsjson --stat -M [--hash]` output (one JSON object) as lines of UTF-8
+ * text ("Name: ...\n", "Size: ...\n", "Metadata:\n  <key>: <value>\n"...), into `out` (`cap`
+ * bytes, cut at a line's end with "(more left out)" when too small). What the remote stores
+ * (names, metadata) is shown with control and text-reordering characters as '?' and each value cut
+ * after 1 KB. Returns 0 when the output is not such an object.
+ */
+int listing_format_details(const char* json, size_t len, char* out, size_t cap);
+
+/* `rclone size --json`: {"count":n,"bytes":n,"sizeless":n}; 0 when the output is not that */
+int listing_parse_size(const char* json, size_t len, uint64_t* count, uint64_t* bytes, uint64_t* sizeless);
+
+/* `rclone about --json`: what the remote tells of its space, each LISTING_SIZE_UNKNOWN when it does not */
+typedef struct {
+    uint64_t total, used, trashed, other, free, objects;
+} ListingAbout;
+
+/* Reads `rclone about --json` output; 0 (and every field unknown) when it is not that */
+int listing_parse_about(const char* json, size_t len, ListingAbout* out);

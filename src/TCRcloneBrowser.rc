@@ -5,7 +5,7 @@
  *    found in the WFX DLL and displays it next to "TCRcloneBrowser" in Network Neighborhood.
  * 2. Version resource (VS_VERSION_INFO): displayed in Windows Explorer / Total Commander
  *    file properties ("Details" tab).
- * 3. The dialog showing a remote as of an earlier time (IDD_AS_OF): Total Commander's own
+ * 3. The properties dialog, also showing a remote as of an earlier time (IDD_AS_OF): Total Commander's own
  *    dialogs (RequestProc) offer no button of the plugin's choosing.
  */
 
@@ -13,32 +13,38 @@
 #pragma code_page(65001)
 
 #include <windows.h>
-#include "version.h"
-#include "resource.h"
-
-1 ICON "TCRcloneBrowser.ico"
+#include "version.h"
+#include "resource.h"
+
+1 ICON "TCRcloneBrowser.ico"
 
 /*
  * Laid out like TCResticBrowser's dialog of a file's versions: Segoe UI 9 (the message font of
- * Windows since Vista), "Go to folder" the default button, first. The time field has the focus;
- * the folder below follows what is typed (as_of_proc() in main.c), and the caption and the texts
- * of IDC_AS_OF_WHAT and IDC_AS_OF_NOTE are set at run time.
+ * Windows since Vista), "Go to folder" the default button. On top the details of the folder or
+ * file and the buttons reading more (Size, Space) or going to its versions and deleted files;
+ * below the remote as of a time: the time field has the focus, and the folder below follows what is
+ * typed (as_of_proc() in main.c). The caption and the texts of IDC_PROPS_DETAILS, IDC_AS_OF_WHAT and
+ * IDC_AS_OF_NOTE are set at run time.
  */
-IDD_AS_OF DIALOGEX 0, 0, 320, 158
+IDD_AS_OF DIALOGEX 0, 0, 320, 282
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
-CAPTION "As of"
+CAPTION "Properties"
 FONT 9, "Segoe UI", 400, 0, 0x1
 BEGIN
-    LTEXT           "", IDC_AS_OF_WHAT, 7, 7, 306, 18
-    EDITTEXT        IDC_AS_OF_TIME, 7, 27, 130, 13, ES_AUTOHSCROLL
-    LTEXT           "YYYY-MM-DD HH:MM:SS[.mmm] [+HH:MM]; without a zone local time; empty: as it is now", -1, 143, 26, 170, 18
-    LTEXT           "", IDC_AS_OF_NOTE, 7, 50, 306, 28
-    LTEXT           "Shown in this folder:", -1, 7, 82, 306, 10
-    EDITTEXT        IDC_AS_OF_PATH, 7, 94, 306, 34, ES_MULTILINE | ES_READONLY | WS_VSCROLL
-    PUSHBUTTON      "File &versions", IDC_AS_OF_VERSIONS, 7, 137, 60, 14
-    DEFPUSHBUTTON   "&Go to folder", IDC_AS_OF_GO, 123, 137, 56, 14
-    PUSHBUTTON      "&Copy to clipboard", IDC_AS_OF_COPY, 183, 137, 76, 14
-    PUSHBUTTON      "Close", IDCANCEL, 263, 137, 50, 14
+    EDITTEXT        IDC_PROPS_DETAILS, 7, 7, 306, 96, ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL
+    PUSHBUTTON      "&Size", IDC_PROPS_SIZE, 7, 107, 56, 14
+    PUSHBUTTON      "S&pace", IDC_PROPS_SPACE, 67, 107, 56, 14
+    PUSHBUTTON      "&Deleted files", IDC_PROPS_DELETED, 127, 107, 64, 14
+    PUSHBUTTON      "File &versions", IDC_AS_OF_VERSIONS, 195, 107, 64, 14
+    LTEXT           "", IDC_AS_OF_WHAT, 7, 131, 306, 18
+    EDITTEXT        IDC_AS_OF_TIME, 7, 151, 130, 13, ES_AUTOHSCROLL
+    LTEXT           "YYYY-MM-DD HH:MM:SS[.mmm] [+HH:MM]; without a zone local time; empty: as it is now", -1, 143, 150, 170, 18
+    LTEXT           "", IDC_AS_OF_NOTE, 7, 172, 306, 28
+    LTEXT           "Shown in this folder:", -1, 7, 204, 306, 10
+    EDITTEXT        IDC_AS_OF_PATH, 7, 216, 306, 34, ES_MULTILINE | ES_READONLY | WS_VSCROLL
+    DEFPUSHBUTTON   "&Go to folder", IDC_AS_OF_GO, 123, 261, 56, 14
+    PUSHBUTTON      "&Copy to clipboard", IDC_AS_OF_COPY, 183, 261, 76, 14
+    PUSHBUTTON      "Close", IDCANCEL, 263, 261, 50, 14
 END
 
 #ifdef _DEBUG

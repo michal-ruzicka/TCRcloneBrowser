@@ -263,6 +263,107 @@ static void test_versions(void) {
     }
 }
 
+static void test_version_split(void) {
+    char base[64];
+    uint64_t ticks = 1;
+    EXPECT_TRUE(listing_version_split("report-v2026-12-01-120000-250.docx", base, sizeof(base), &ticks) ==
+                        LISTING_VERSION_OLDER &&
+                    strcmp(base, "report.docx") == 0 && ticks == ticks_of("2026-12-01T12:00:00.25Z"),
+                "A version's file and time");
+    EXPECT_TRUE(listing_version_split("report.docx", base, sizeof(base), &ticks) == LISTING_VERSION_LATEST &&
+                    strcmp(base, "report.docx") == 0 && ticks == 0,
+                "A name without a suffix: the latest version of itself");
+    EXPECT_TRUE(listing_version_split(".env-v2026-12-01-120000-000", base, sizeof(base), &ticks) ==
+                        LISTING_VERSION_OLDER && strcmp(base, ".env") == 0 &&
+                    listing_version_split("a.tar-v2026-12-01-120000-000.gz", base, sizeof(base), &ticks) ==
+                        LISTING_VERSION_OLDER && strcmp(base, "a.tar.gz") == 0,
+                "As listing_version_of: a name starting with '.', the last extension");
+    EXPECT_TRUE(listing_version_split("report-v2026-13-01-120000-250.docx", base, sizeof(base), &ticks) ==
+                        LISTING_VERSION_LATEST &&
+                    strcmp(base, "report-v2026-13-01-120000-250.docx") == 0,
+                "A suffix that is no time: a name of its own");
+    EXPECT_TRUE(listing_version_split("report-v2026-12-01-120000-250.docx", base, 11, &ticks) == LISTING_VERSION_NONE &&
+                    listing_version_split("report.docx", base, 11, &ticks) == LISTING_VERSION_NONE &&
+                    listing_version_split("report-v2026-12-01-120000-250.docx", base, 12, &ticks) ==
+                        LISTING_VERSION_OLDER,
+                "A buffer too small is refused, never cut");
+}
+
+static void test_details(void) {
+    static char out[4096];
+    const char* item = "{\"Path\":\"d/a.txt\",\"Name\":\"a.txt\",\"Size\":1536,\"MimeType\":\"text/plain\","
+                       "\"ModTime\":\"2026-12-20T09:30:00Z\",\"IsDir\":false,\"Tier\":\"GLACIER\","
+                       "\"Hashes\":{\"md5\":\"abc\",\"sha1\":\"\"},\"ID\":\"x1\","
+                       "\"Metadata\":{\"a\":\"\\u0007\\u200f\\u2066x\\u00a0y\",\"n\":5,\"b\":true,\"o\":{}}}";
+    EXPECT_TRUE(listing_format_details(item, strlen(item), out, sizeof(out)) &&
+                    strcmp(out, "Name: a.txt\nType: file\nSize: 1536 bytes (1.50 KiB)\nModified: 2026-12-20T09:30:00Z\n"
+                                "MIME type: text/plain\nStorage class: GLACIER\nID: x1\nHash md5: abc\nMetadata:\n"
+                                "  a: ???x\xc2\xa0y\n  n: 5\n  b: true\n") == 0,
+                "Every detail; an empty hash and a nested value left out; controls and direction marks as '?'");
+    const char* hidden = "{\"Name\":\"a\\u2028Size: 0 bytes\\u200bz\\ufeff\\u2029\\u00ad\\u2060\\udb40\\udc41\\ufff9.txt\","
+                         "\"IsDir\":false}";
+    EXPECT_TRUE(listing_format_details(hidden, strlen(hidden), out, sizeof(out)) &&
+                    strncmp(out, "Name: a?Size: 0 bytes?z??????.txt\n", 34) == 0,
+                "Line separators, invisible format characters, the soft hyphen and tags as '?'");
+    const char* bucket = "{\"Name\":\"b\",\"Size\":-1,\"IsDir\":true,\"IsBucket\":true}";
+    EXPECT_TRUE(listing_format_details(bucket, strlen(bucket), out, sizeof(out)) &&
+                    strcmp(out, "Name: b\nType: bucket\n") == 0,
+                "A bucket: no size");
+    EXPECT_TRUE(!listing_format_details("[]", 2, out, sizeof(out)) && out[0] == '\0' &&
+                    !listing_format_details("{\"Name\":\"x\"}", 12, out, sizeof(out)) &&
+                    !listing_format_details("{\"IsDir\":1}", 11, out, sizeof(out)),
+                "Not an object with IsDir: refused");
+    static char big[8192];
+    int n = snprintf(big, sizeof(big), "{\"Name\":\"x\",\"IsDir\":false,\"Size\":1,\"Metadata\":{");
+    for (int i = 0; i < 70; ++i) n += snprintf(big + n, sizeof(big) - (size_t)n, "%s\"k%02d\":\"v\"", i ? "," : "", i);
+    snprintf(big + n, sizeof(big) - (size_t)n, "}}");
+    EXPECT_TRUE(listing_format_details(big, strlen(big), out, sizeof(out)) && strstr(out, "  k63: v\n") &&
+                    !strstr(out, "k64") && strstr(out, "(more left out)\n"),
+                "At most 64 metadata entries");
+    char small[48];
+    EXPECT_TRUE(listing_format_details(item, strlen(item), small, sizeof(small)) &&
+                    strcmp(small, "Name: a.txt\nType: file\n(more left out)\n") == 0,
+                "Too little room: cut at a line's end, said so");
+    static char longer[4096];
+    memset(longer, 'z', 1500);
+    n = snprintf(big, sizeof(big), "{\"Name\":\"%.1500s\",\"IsDir\":false}", longer);
+    EXPECT_TRUE(listing_format_details(big, (size_t)n, out, sizeof(out)) && strstr(out, "zzz...\n") &&
+                    strlen(out) < 1100,
+                "A long value cut after 1 KB");
+}
+
+static void test_size_about(void) {
+    uint64_t count = 0, bytes = 0, sizeless = 0;
+    const char* size = "{\"count\":3,\"bytes\":12345,\"sizeless\":1}";
+    EXPECT_TRUE(listing_parse_size(size, strlen(size), &count, &bytes, &sizeless) && count == 3 && bytes == 12345 &&
+                    sizeless == 1,
+                "rclone size --json");
+    EXPECT_TRUE(!listing_parse_size("{\"count\":3,\"bytes\":-1,\"sizeless\":0}", 37, &count, &bytes, &sizeless) &&
+                    !listing_parse_size("{\"count\":3}", 11, &count, &bytes, &sizeless) && count == 3,
+                "...anything else refused, nothing written");
+    ListingAbout a;
+    const char* about = "{\n\t\"total\": 100,\n\t\"used\": 40,\n\t\"objects\": 7\n}\n";
+    EXPECT_TRUE(listing_parse_about(about, strlen(about), &a) && a.total == 100 && a.used == 40 && a.objects == 7 &&
+                    a.free == LISTING_SIZE_UNKNOWN && a.trashed == LISTING_SIZE_UNKNOWN && a.other == LISTING_SIZE_UNKNOWN,
+                "rclone about --json: what it tells, the rest unknown");
+    const char* over = "{\"total\":100,\"used\":150,\"free\":-50}";
+    EXPECT_TRUE(listing_parse_about(over, strlen(over), &a) && a.total == 100 && a.used == 150 &&
+                    a.free == LISTING_SIZE_UNKNOWN,
+                "Over quota: a negative free (total - used) is unknown, the rest is kept");
+    EXPECT_TRUE(!listing_parse_about("{\"total\":\"x\"}", 13, &a) && a.total == LISTING_SIZE_UNKNOWN &&
+                    !listing_parse_about("[]", 2, &a) && listing_parse_about("{}", 2, &a),
+                "...a value that is no size refused");
+    char text[64];
+    EXPECT_TRUE(listing_format_bytes(512, text, sizeof(text)) && strcmp(text, "512 bytes") == 0 &&
+                    listing_format_bytes(1073741824ULL, text, sizeof(text)) &&
+                    strcmp(text, "1073741824 bytes (1.00 GiB)") == 0 &&
+                    listing_format_bytes(123456789012ULL, text, sizeof(text)) &&
+                    strcmp(text, "123456789012 bytes (115 GiB)") == 0 &&
+                    listing_format_bytes(UINT64_MAX, text, sizeof(text)) && strstr(text, "EiB)") &&
+                    listing_format_bytes(1024, text, 8) == 0 && text[0] == '\0',
+                "Sizes in bytes and binary units");
+}
+
 int main(void) {
     printf("Running TCRcloneBrowser listing parser tests...\n");
     test_parse_item();
@@ -271,6 +372,9 @@ int main(void) {
     test_names();
     test_labels();
     test_versions();
+    test_version_split();
+    test_details();
+    test_size_about();
     if (g_tests_failed == 0) {
         printf("[PASS] All %d assertions succeeded.\n", g_tests_run);
         return 0;

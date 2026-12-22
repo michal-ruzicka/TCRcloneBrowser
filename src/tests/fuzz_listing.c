@@ -1,7 +1,8 @@
 /*
  * Coverage-guided fuzz target for the parsers of rclone's output (libFuzzer entry point): the
  * line-by-line reader of `rclone lsjson`, one `lsjson --stat` object and `rclone listremotes --json`,
- * rclone's names of earlier versions, and the time labels of folders and the dialog.
+ * rclone's names of earlier versions, the time labels of folders and the dialog, and the details,
+ * `rclone size` and `rclone about` output the properties dialog shows.
  *
  * Not part of build.cmd: it needs a compiler with libFuzzer, e.g. from src/ with clang:
  *   clang -std=c11 -g -O1 -I. -fsanitize=fuzzer,address,undefined tests/fuzz_listing.c listing.c timestamp.c json.c -o fuzz_listing
@@ -73,7 +74,38 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     int kind       = listing_version_of(name, file, &ticks);
     CHECK(kind == LISTING_VERSION_OLDER ? ticks != 0 : ticks == 0);
     if (kind == LISTING_VERSION_LATEST) CHECK(strcmp(name, file) == 0);
+
+    /* Split, a version names a shorter file, a version of which it is */
+    char base[LISTING_NAME_BYTES];
+    int split = listing_version_split(name, base, sizeof(base), &ticks);
+    if (split == LISTING_VERSION_LATEST) CHECK(strcmp(base, name) == 0 && ticks == 0);
+    if (split == LISTING_VERSION_OLDER) {
+        uint64_t again = 0;
+        CHECK(ticks != 0 && strlen(base) + 23 == strlen(name));
+        CHECK(listing_version_of(name, base, &again) == LISTING_VERSION_OLDER && again == ticks);
+    }
     free(copy);
+
+    /* The details: bounded, cut at a line's end, nothing hidden (controls, text-reordering marks) */
+    static char details[512];
+    if (listing_format_details(text, size, details, sizeof(details))) {
+        size_t dlen = strlen(details);
+        CHECK(dlen < sizeof(details) && (dlen == 0 || details[dlen - 1] == '\n'));
+        for (size_t i = 0; i < dlen; ++i) {
+            unsigned char c = (unsigned char)details[i];
+            CHECK(c >= 0x20 || c == '\n');
+            CHECK(c != 0x7F);
+            if (i + 2 < dlen && c == 0xE2) {
+                unsigned char c1 = (unsigned char)details[i + 1], c2 = (unsigned char)details[i + 2];
+                CHECK(!(c1 == 0x80 && ((c2 >= 0xAA && c2 <= 0xAE) || c2 == 0x8E || c2 == 0x8F)));
+                CHECK(!(c1 == 0x81 && c2 >= 0xA6 && c2 <= 0xA9));
+            }
+        }
+    }
+    uint64_t count = 0, bytes = 0, sizeless = 0;
+    (void)listing_parse_size(text, size, &count, &bytes, &sizeless);
+    ListingAbout about;
+    if (!listing_parse_about(text, size, &about)) CHECK(about.total == LISTING_SIZE_UNKNOWN);
 
     /* As a label: one that parses with a zone is written and read back as the same instant */
     for (int strict = 0; strict <= 1; ++strict) {

@@ -103,9 +103,13 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
 - Every run gets `--config "<file>"` (when set), `--ask-password=false` and
   `--use-json-log`, the subcommand, then `--` before the remote path. The
   allowed subcommands are exactly `version`, `listremotes`, `lsjson`,
-  `lsjson --stat`, `cat` and `backend versioning -- <remote>:<bucket>`
-  (`lsjson` also with `--s3-versions --b2-versions`); add
-  none that writes or listens. **`backend versioning` sets versioning when
+  `lsjson --stat` (also `--metadata`, `--hash`), `cat`, `size --json`,
+  `about --json` and `backend versioning -- <remote>:<bucket>` (`lsjson`
+  also with `--s3-versions --b2-versions`, and `--s3-version-deleted` only
+  with those, never with a version-at time: rclone would then list a file
+  deleted at that time as an empty one); add none that writes or listens.
+  The maintainer's rule: a new command only when it provably never changes a
+  remote or its settings (above all never switches versioning off). **`backend versioning` sets versioning when
   given one more argument** (rclone 1.75.1 `setGetVersioning`: writes with
   exactly one): its command line is fixed in `rclone_bucket_versioning`,
   `RcloneOptions.version_at` is not passed to it, and `fake_rclone` prints
@@ -135,9 +139,33 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   version is `cat` of the file with `--s3-version-at` at the version's time;
   a version name is trusted only from a cached listing marked `versions`,
   else after `lsjson --stat` shows its folder is a file. rclone refuses
-  `--s3-versions` with `--s3-version-at` (`format_options` too). S3 delete
-  markers (`--s3-version-deleted`) are not shown: indistinguishable from
-  empty versions in lsjson.
+  `--s3-versions` with `--s3-version-at` (`format_options` too). S3 deletion
+  markers come as empty versions (`isDeleteMarker` is a pointer to 0), so
+  on S3 the folder is listed twice, with and without `--s3-version-deleted`
+  (`add_deletion_markers`: empty versions only the second has); named
+  `<label> (deleted) <file>`, never copied. B2 skips hidden files in every
+  listing (`itemToDirEntry`): no deletion time there. A path `<file>\` that
+  no longer exists falls back to its versions when it has any.
+- **Deleted files**: the remote component `<remote> [deleted]`
+  (`WfxParsedPath.deleted`, versions_offered only) lists a folder with
+  `rclone_list_versions(file NULL)`: every folder and each file without a
+  latest version, as its newest version (`ftCreationTime` = that version's
+  time, what F5 copies with version-at; `ftLastWriteTime` = the newest
+  marker after it, else the version's). Kept in the listing cache like any
+  folder; F5 without it lists the file's versions again
+  (`latest_earlier_version`).
+- **Properties dialog** (`IDD_AS_OF`, `show_as_of`): details of a file from
+  `lsjson --stat --metadata` (`--hash` only for `type_stores_hashes`: local
+  and sftp compute hashes by reading the file), formatted and sanitized by
+  `listing_format_details` (portable, fuzzed: controls and bidi marks become
+  `?`, values cut at 1 KB). `Size`/`Space` run `rclone size`/`about` on a
+  worker thread (`PropsJob`) that never prompts for a password
+  (`run_with_password_ex`, may_prompt FALSE: TC's RequestProc belongs to its
+  thread); the dialog joins it before returning without pumping messages, so
+  the worker never calls LogProc itself (`t_BackgroundThread`: `conn_log`
+  defers). The dialog opens on every
+  remote; where as-of is not offered the note says why and Close is the
+  default.
 - **Remote names** are validated (`listing_remote_name_valid`): ASCII
   letters, digits, `_ . + @ -` and spaces (non-ASCII left to rclone), no
   leading `-` or space, no trailing space, so on-the-fly backends
@@ -145,11 +173,11 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   single ASCII letter (rclone on Windows reads `C:` as the drive). Path
   components must pass `listing_name_usable` (separators, invalid UTF-8,
   only dots and spaces, 766+ bytes are refused); names that fail are left
-  out of listings. They may hold controls and bidi characters: the log
-  flattens line breaks, `go_to_folder` refuses controls (`\r` ends a "CD"
-  path), and a copy's whole local path must pass
-  `config_is_plain_local_path` (TC creates the folders of a copied folder
-  from remote names).
+  out of listings. They may hold controls and bidi characters: the details
+  text replaces those (`hides_text`), the log flattens line breaks,
+  `go_to_folder` refuses controls (`\r` ends a "CD" path), and a copy's
+  whole local path must pass `config_is_plain_local_path` (TC creates the
+  folders of a copied folder from remote names).
 - **Listing cache** (`main.c`): FsFindFirstW shows a folder entered again
   from the last 16 listings while younger than `ListingCacheSeconds`, if read
   from the same configuration file. Total Commander does not announce a
@@ -214,8 +242,8 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
 | --- | --- |
 | `src/main.c` | WFX entry points, path routing, password sessions, listing cache, connection log |
 | `src/config.c` | INI lookup and parsing, `[Config: <alias>]`, `rclone.exe` resolution, `PasswordCommand` splitting |
-| `src/rclone_cli.c` | Process launch, environment, pipes, timeouts, failure classification, the five commands |
-| `src/listing.c` | Portable C11 (no Win32): `lsjson` stream and items, `listremotes --json`, name validation |
+| `src/rclone_cli.c` | Process launch, environment, pipes, timeouts, failure classification, the commands |
+| `src/listing.c` | Portable C11 (no Win32): `lsjson` stream and items, `listremotes --json`, name validation, version names, details/`size`/`about` output |
 | `src/json.c`, `src/timestamp.c` | Portable: strict JSON reader with arena; RFC 3339 to FILETIME ticks, "as of" labels and rclone's version time |
 | `src/log.c` | Optional diagnostic log (UTF-8, appended) |
 | `src/TCRcloneBrowser.def` | The 15 exports; `test_plugin_dll` asserts the exact surface |
@@ -254,8 +282,9 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   (C4701), never `memset`/`memcpy`/`free` an array of pointers to const
   without a cast (C4090), and before committing run clang with `-Wshadow
   -Wshorten-64-to-32 -Wimplicit-int-conversion -Wconditional-uninitialized
-  -Wframe-larger-than=16000` over every file, tests included (`/analyze`
-  covers them). `/analyze` does not look into callees: a NULL test hidden in
+  -Wframe-larger-than=16000` (no `-O`: with `-O1` inlining puts
+  `FsExecuteFileW` above it, as it was before) over every file, tests
+  included (`/analyze` covers them). `/analyze` does not look into callees: a NULL test hidden in
   a helper function is not seen (C6387, hence the `has_text` macro), and a
   freed pointer passed to a function that refills it still counts as freed
   (C6001: set it to NULL after `free`). Wine reuses process IDs quickly: per-PID scratch folders must be

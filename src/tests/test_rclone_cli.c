@@ -610,7 +610,7 @@ static void test_list_versions(void) {
     RcloneAccess access = {L"C:\\c.conf", NULL, NULL, &as_of};
     RcloneVersion* v    = NULL;
     size_t count        = 0;
-    RcloneResult res = rclone_list_versions(g_fake, &access, L"fk", L"\\vers", L"report.docx", NULL, &v, &count, err,
+    RcloneResult res = rclone_list_versions(g_fake, &access, L"fk", L"\\vers", L"report.docx", FALSE, NULL, &v, &count, err,
                                             _countof(err));
     EXPECT_TRUE(res == RCLONE_OK && count == 3 && v != NULL, "The latest and two earlier versions; other files and a "
                                                              "folder named like a version left out");
@@ -627,21 +627,66 @@ static void test_list_versions(void) {
                     !file_contains(runs_log, "version-at"),
                 "Exactly lsjson --s3-versions --b2-versions of the folder, server times, no time to show it as of");
     as_of.no_modtime = TRUE;
-    res = rclone_list_versions(g_fake, &access, L"fk", L"\\vers", L"other.txt", NULL, &v, &count, err, _countof(err));
-    EXPECT_TRUE(res == RCLONE_OK && count == 2 && v[0].ticks == utc_ticks(2026, 12, 1, 12, 0, 0, 250) && v[1].ticks == 0,
-                "Another file's versions, in rclone's order");
+    res = rclone_list_versions(g_fake, &access, L"fk", L"\\vers", L"other.txt", FALSE, NULL, &v, &count, err, _countof(err));
+    EXPECT_TRUE(res == RCLONE_OK && count == 3 && v[0].ticks == utc_ticks(2026, 6, 1, 0, 0, 0, 0) &&
+                    v[0].find.nFileSizeLow == 0 && v[1].ticks == utc_ticks(2026, 12, 1, 12, 0, 0, 250) &&
+                    v[2].ticks == 0,
+                "Another file's versions, an empty one too, in rclone's order");
     free(v);
     v = NULL;
     EXPECT_TRUE(file_contains(runs_log, "--use-json-log|--s3-versions|--b2-versions|lsjson|--no-modtime|--no-mimetype|"
                                         "--|fk:vers\n"),
                 "NoModTime: no time at all, not the server's");
-    res = rclone_list_versions(g_fake, &access, L"fk", L"\\vers", L"none.txt", NULL, &v, &count, err, _countof(err));
+    res = rclone_list_versions(g_fake, &access, L"fk", L"\\vers", L"none.txt", FALSE, NULL, &v, &count, err, _countof(err));
     EXPECT_TRUE(res == RCLONE_OK && count == 0 && v == NULL, "A file without versions there: none");
-    EXPECT_TRUE(rclone_list_versions(g_fake, &access, L"fk", L"\\vers", L"a\\b", NULL, &v, &count, err,
+
+    /* Deletion markers: what a listing with --s3-version-deleted adds, earlier versions of size 0 */
+    as_of.no_modtime = FALSE;
+    res = rclone_list_versions(g_fake, &access, L"fk", L"\\vers", L"report.docx", TRUE, NULL, &v, &count, err,
+                               _countof(err));
+    EXPECT_TRUE(res == RCLONE_OK && count == 4 && !v[0].deleted && !v[1].deleted && !v[2].deleted && v[3].deleted &&
+                    v[3].ticks == utc_ticks(2026, 11, 20, 0, 0, 0, 0) && wcscmp(v[3].find.cFileName, L"report.docx") == 0,
+                "With deletion markers: the file's marker appended, after its versions");
+    free(v);
+    v = NULL;
+    EXPECT_TRUE(file_contains(runs_log, "--use-server-modtime|--s3-versions|--b2-versions|--s3-version-deleted|lsjson|"
+                                        "--no-mimetype|--|fk:vers\n"),
+                "...read with --s3-version-deleted, never as of a time");
+    res = rclone_list_versions(g_fake, &access, L"fk", L"\\vers", L"other.txt", TRUE, NULL, &v, &count, err,
+                               _countof(err));
+    EXPECT_TRUE(res == RCLONE_OK && count == 3 && !v[0].deleted && !v[1].deleted && !v[2].deleted,
+                "An empty version listed without markers too is no marker");
+    free(v);
+    v = NULL;
+
+    /* A whole folder: each file's versions under its own name, and its folders */
+    res = rclone_list_versions(g_fake, &access, L"fk", L"\\vers", NULL, TRUE, NULL, &v, &count, err, _countof(err));
+    size_t gone = 0, markers = 0, dirs = 0;
+    for (size_t i = 0; res == RCLONE_OK && i < count; ++i) {
+        if (wcscmp(v[i].find.cFileName, L"gone.txt") == 0 && v[i].ticks != 0) gone++;
+        if (v[i].deleted) markers++;
+        if (v[i].find.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) dirs++;
+    }
+    EXPECT_TRUE(res == RCLONE_OK && count == 12 && gone == 3 && markers == 2 && dirs == 2,
+                "The folder's 12 entries: gone.txt's two versions and marker, 2 markers in all, 2 folders");
+    free(v);
+    v = NULL;
+
+    /* --s3-version-deleted only with --s3-versions */
+    static RcloneOptions markers_only;
+    memset(&markers_only, 0, sizeof(markers_only));
+    markers_only.low_level_retries = -1;
+    markers_only.versions_deleted  = TRUE;
+    RcloneAccess markers_access    = {NULL, NULL, NULL, &markers_only};
+    WIN32_FIND_DATAW* items        = NULL;
+    EXPECT_TRUE(rclone_list_folder(g_fake, &markers_access, L"fk", L"\\vers", NULL, &items, &count, err,
+                                   _countof(err)) == RCLONE_ERR_INVALID_ARG && items == NULL,
+                "Deletion markers are never asked for outside a listing of versions");
+    EXPECT_TRUE(rclone_list_versions(g_fake, &access, L"fk", L"\\vers", L"a\\b", FALSE, NULL, &v, &count, err,
                                      _countof(err)) == RCLONE_ERR_INVALID_ARG &&
-                    rclone_list_versions(g_fake, &access, L"fk", L"\\vers", L"", NULL, &v, &count, err,
+                    rclone_list_versions(g_fake, &access, L"fk", L"\\vers", L"", FALSE, NULL, &v, &count, err,
                                          _countof(err)) == RCLONE_ERR_INVALID_ARG &&
-                    rclone_list_versions(g_fake, &access, L"fk", L"\\..", L"x", NULL, &v, &count, err,
+                    rclone_list_versions(g_fake, &access, L"fk", L"\\..", L"x", FALSE, NULL, &v, &count, err,
                                          _countof(err)) == RCLONE_ERR_INVALID_ARG,
                 "A file name is one component, the folder a usable path");
     SetEnvironmentVariableW(L"FAKE_RCLONE_LOG", NULL);
@@ -724,6 +769,65 @@ static void test_stat(void) {
     EXPECT_TRUE(rclone_stat(g_fake, ACCESS(NULL, NULL, NULL), L"fk", L"\\garbage", NULL, &fd, err, _countof(err)) ==
                     RCLONE_ERR_JSON_PARSE,
                 "An object without IsDir is refused");
+}
+
+/* `rclone lsjson --stat --metadata [--hash]`, `rclone size` and `rclone about`: read-only, fixed arguments */
+static void test_details_size_about(void) {
+    WCHAR err[512], runs_log[MAX_PATH];
+    swprintf_s(runs_log, MAX_PATH, L"%ls\\runs_details.log", g_test_dir);
+    DeleteFileW(runs_log);
+    SetEnvironmentVariableW(L"FAKE_RCLONE_LOG", runs_log);
+    static char text[RCLONE_DETAILS_BYTES];
+    EXPECT_TRUE(rclone_stat_details(g_fake, ACCESS(NULL, NULL, NULL), L"fk", L"\\dir\\a.txt", TRUE, NULL, text,
+                                    sizeof(text), err, _countof(err)) == RCLONE_OK,
+                "The details of a file");
+    EXPECT_TRUE(strstr(text, "Name: a.txt\nType: file\nSize: 5 bytes\nModified: 2026-12-20T09:30:00.5+01:00\n"
+                             "MIME type: text/plain\nStorage class: STANDARD\n"
+                             "Hash md5: 5d41402abc4b2a76b9719d911017c592\nMetadata:\n  btime: 2026-12-20T08:30:00.5Z\n"
+                             "  x-amz-meta-note: line1?line2?gnp.exe\n") == text,
+                "...as lines, the stored metadata without its line break and text-reordering character");
+    EXPECT_TRUE(file_contains(runs_log, "|lsjson|--stat|--metadata|--hash|--|fk:dir/a.txt\n"), "...exactly that command");
+    EXPECT_TRUE(rclone_stat_details(g_fake, ACCESS(NULL, NULL, NULL), L"fk", L"\\dir\\a.txt", FALSE, NULL, text,
+                                    sizeof(text), err, _countof(err)) == RCLONE_OK &&
+                    strstr(text, "Hash") == NULL && file_contains(runs_log, "|lsjson|--stat|--metadata|--|fk:dir/a.txt\n"),
+                "Without hashes: no --hash");
+    EXPECT_TRUE(rclone_stat_details(g_fake, ACCESS(NULL, NULL, NULL), L"fk", L"\\garbage", FALSE, NULL, text,
+                                    sizeof(text), err, _countof(err)) == RCLONE_ERR_JSON_PARSE &&
+                    rclone_stat_details(g_fake, ACCESS(NULL, NULL, NULL), L"fk", L"\\missing", FALSE, NULL, text,
+                                        sizeof(text), err, _countof(err)) == RCLONE_ERR_PATH_NOT_FOUND &&
+                    rclone_stat_details(g_fake, ACCESS(NULL, NULL, NULL), L"fk", L"\\..", FALSE, NULL, text,
+                                        sizeof(text), err, _countof(err)) == RCLONE_ERR_INVALID_ARG,
+                "Other output, a missing path and an unusable one");
+
+    RcloneSize size;
+    EXPECT_TRUE(rclone_size(g_fake, ACCESS(NULL, NULL, NULL), L"fk", L"\\dir", NULL, &size, err, _countof(err)) ==
+                        RCLONE_OK &&
+                    size.count == 3 && size.bytes == 12345 && size.sizeless == 1 &&
+                    file_contains(runs_log, "|size|--json|--|fk:dir\n"),
+                "rclone size --json of a folder");
+    EXPECT_TRUE(rclone_size(g_fake, ACCESS(NULL, NULL, NULL), L"fk", L"\\garbage", NULL, &size, err, _countof(err)) ==
+                    RCLONE_ERR_JSON_PARSE,
+                "...other output refused");
+    RcloneExecOptions stop;
+    memset(&stop, 0, sizeof(stop));
+    stop.timeout_ms = 500;
+    ULONGLONG started = GetTickCount64();
+    EXPECT_TRUE(rclone_size(g_fake, ACCESS(NULL, NULL, NULL), L"fk", L"\\slowdir", &stop, &size, err, _countof(err)) ==
+                        RCLONE_ERR_TIMEOUT &&
+                    GetTickCount64() - started < 10000,
+                "...a long count ends with the run's limit");
+
+    ListingAbout about;
+    EXPECT_TRUE(rclone_about(g_fake, ACCESS(NULL, NULL, NULL), L"fk", NULL, &about, err, _countof(err)) == RCLONE_OK &&
+                    about.total == 1099511627776ULL && about.used == 1073741824ULL && about.free == 1098437885952ULL &&
+                    about.trashed == LISTING_SIZE_UNKNOWN && about.objects == LISTING_SIZE_UNKNOWN &&
+                    file_contains(runs_log, "|about|--json|--|fk:\n"),
+                "rclone about --json of the remote, what it does not tell unknown");
+    EXPECT_TRUE(rclone_about(g_fake, ACCESS(NULL, NULL, NULL), L":s3", NULL, &about, err, _countof(err)) ==
+                    RCLONE_ERR_INVALID_ARG,
+                "...never of an on-the-fly remote");
+    SetEnvironmentVariableW(L"FAKE_RCLONE_LOG", NULL);
+    DeleteFileW(runs_log);
 }
 
 static int g_progress_calls = 0;
@@ -998,6 +1102,7 @@ int main(void) {
     test_remote_type();
     test_bucket_versioning();
     test_list_versions();
+    test_details_size_about();
     test_list_folder();
     test_stat();
     test_copy_file();

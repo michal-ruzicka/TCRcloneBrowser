@@ -15,7 +15,15 @@
  * The folder "vers" holds report.docx and other.txt; with --s3-versions it lists their earlier
  * versions as rclone names them (report-v2026-12-01-120000-250.docx) and a folder named like one.
  * `cat` of vers/report.docx prints the --s3-version-at time it was given, or "now". rclone refuses
- * --s3-versions together with --s3-version-at, and so does the fake.
+ * --s3-versions together with --s3-version-at, and so does the fake. "vers" also held gone.txt,
+ * deleted since: only its earlier versions are listed, and with --s3-version-deleted the deletion
+ * markers of both files (empty versions) and an empty version other.txt really had; the folder
+ * "olddir", whose files are all deleted, is listed only with versions.
+ *
+ * `lsjson --stat --metadata` adds a MIME type, a storage class and metadata (one value with control
+ * and text-reordering characters), `--hash` an MD5. `size --json` of "dir" counts 3 files of 12345
+ * bytes, one of unknown size; of "slowdir" (a folder) it first sleeps 20 s. `about --json` of the
+ * remote tells a total, used and free space.
  */
 #ifndef UNICODE
 #define UNICODE
@@ -29,6 +37,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
+
+static BOOL g_metadata, g_hash; /* lsjson --metadata, --hash */
 
 static void put_out(const char* text) {
     fwrite(text, 1, strlen(text), stdout);
@@ -90,7 +100,7 @@ static int stat_mode(const char* mode) {
         return 0;
     }
     if (strcmp(mode, "dir") == 0 || strcmp(mode, "list-file") == 0 || strcmp(mode, "ver-on") == 0 ||
-        strcmp(mode, "ver-off") == 0 || strcmp(mode, "vers") == 0) {
+        strcmp(mode, "ver-off") == 0 || strcmp(mode, "vers") == 0 || strcmp(mode, "slowdir") == 0) {
         printf("{\n\t\"Path\": \"%s\",\n\t\"Name\": \"%s\",\n\t\"Size\": -1,\n"
                "\t\"ModTime\": \"2026-12-20T09:30:00.123456789+01:00\",\n\t\"IsDir\": true\n}\n", mode, mode);
         fflush(stdout);
@@ -98,14 +108,40 @@ static int stat_mode(const char* mode) {
     }
     const char* slash = strrchr(mode, '/');
     const char* name  = slash ? slash + 1 : mode;
+    if (strcmp(mode, "vers/gone.txt") == 0) {
+        log_json("error", "error in Stat: object not found");
+        return 3;
+    }
     int size = strcmp(name, "empty") == 0 || strcmp(name, "empty.txt") == 0 ? 0 : strcmp(name, "slow") == 0 ? 3 : 5;
-    printf("{\n\t\"Path\": \"%s\",\n\t\"Name\": \"%s\",\n\t\"Size\": %d,\n"
-           "\t\"ModTime\": \"2026-12-20T09:30:00.5+01:00\",\n\t\"IsDir\": false\n}\n", mode, name, size);
+    printf("{\n\t\"Path\": \"%s\",\n\t\"Name\": \"%s\",\n\t\"Size\": %d,\n", mode, name, size);
+    if (g_metadata) put_out("\t\"MimeType\": \"text/plain\",\n");
+    put_out("\t\"ModTime\": \"2026-12-20T09:30:00.5+01:00\",\n\t\"IsDir\": false");
+    if (g_hash) put_out(",\n\t\"Hashes\": {\n\t\t\"md5\": \"5d41402abc4b2a76b9719d911017c592\"\n\t}");
+    if (g_metadata) {
+        put_out(",\n\t\"Tier\": \"STANDARD\",\n\t\"Metadata\": {\n\t\t\"btime\": \"2026-12-20T08:30:00.5Z\",\n"
+                "\t\t\"x-amz-meta-note\": \"line1\\nline2\\u202egnp.exe\"\n\t}");
+    }
+    put_out("\n}\n");
     fflush(stdout);
     return 0;
 }
 
 static int run_mode(const char* cmd, BOOL stat, const char* mode) {
+    if (strcmp(cmd, "size") == 0) {
+        if (strcmp(mode, "garbage") == 0) {
+            put_out("{\"count\":1}\n");
+            return 0;
+        }
+        if (strcmp(mode, "slowdir") == 0) Sleep(20000);
+        if (strcmp(mode, "dir") == 0 || strcmp(mode, "slowdir") == 0 || strcmp(mode, "") == 0) {
+            put_out("{\"count\":3,\"bytes\":12345,\"sizeless\":1}\n");
+            return 0;
+        }
+    }
+    if (strcmp(cmd, "about") == 0 && strcmp(mode, "") == 0) {
+        put_out("{\n\t\"total\": 1099511627776,\n\t\"used\": 1073741824,\n\t\"free\": 1098437885952\n}\n");
+        return 0;
+    }
     if (strcmp(cmd, "lsjson") == 0 && stat) return stat_mode(mode);
     if (strcmp(mode, "missing") == 0) {
         log_json("error", "error listing: directory not found");
@@ -282,9 +318,13 @@ int main(int argc, char** argv) {
     int after_end      = 0;  /* Arguments after the target */
     const char* version_at = NULL;
     BOOL versions          = FALSE;
+    BOOL version_deleted   = FALSE;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--s3-version-at") == 0 && i + 1 < argc) version_at = argv[i + 1];
         if (strcmp(argv[i], "--s3-versions") == 0) versions = TRUE;
+        if (strcmp(argv[i], "--s3-version-deleted") == 0) version_deleted = TRUE;
+        if (strcmp(argv[i], "--metadata") == 0) g_metadata = TRUE;
+        if (strcmp(argv[i], "--hash") == 0) g_hash = TRUE;
         if (strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "--contimeout") == 0 ||
             strcmp(argv[i], "--low-level-retries") == 0 || strcmp(argv[i], "--drive-export-formats") == 0 ||
             strcmp(argv[i], "--s3-version-at") == 0 || strcmp(argv[i], "--b2-version-at") == 0) {
@@ -356,6 +396,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     const char* mode = target + 3;
+    if (version_deleted && !versions) {
+        log_json("critical", "the fake refuses --s3-version-deleted without --s3-versions");
+        return 1;
+    }
     if (versions && version_at) {
         log_json("critical", "Failed to create file system: s3: can't use --s3-versions and --s3-version-at at the same time");
         return 1;
@@ -363,6 +407,19 @@ int main(int argc, char** argv) {
     if (strcmp(mode, "vers") == 0 && strcmp(cmd, "lsjson") == 0 && !stat) {
         put_out("[\n" ITEM("report.docx", "report.docx", "5", "2026-12-20T09:30:00Z", "false") ",\n");
         if (versions) {
+            put_out(ITEM("olddir", "olddir", "-1", "2026-12-20T09:30:00Z", "true") ",\n");
+            put_out(ITEM("gone-v2026-11-01-080000-000.txt", "gone-v2026-11-01-080000-000.txt", "7",
+                         "2026-11-01T08:00:00Z", "false") ",\n");
+            put_out(ITEM("gone-v2026-10-01-080000-000.txt", "gone-v2026-10-01-080000-000.txt", "6",
+                         "2026-10-01T08:00:00Z", "false") ",\n");
+            put_out(ITEM("other-v2026-06-01-000000-000.txt", "other-v2026-06-01-000000-000.txt", "0",
+                         "2026-06-01T00:00:00Z", "false") ",\n");
+            if (version_deleted) {
+                put_out(ITEM("gone-v2026-11-15-100000-500.txt", "gone-v2026-11-15-100000-500.txt", "0",
+                             "2026-11-15T10:00:00.5Z", "false") ",\n");
+                put_out(ITEM("report-v2026-11-20-000000-000.docx", "report-v2026-11-20-000000-000.docx", "0",
+                             "2026-11-20T00:00:00Z", "false") ",\n");
+            }
             put_out(ITEM("report-v2026-12-01-120000-250.docx", "report-v2026-12-01-120000-250.docx", "4",
                          "2026-12-01T12:00:00.25Z", "false") ",\n");
             put_out(ITEM("report-v2026-07-01-090000-000.docx", "report-v2026-07-01-090000-000.docx", "3",
@@ -374,6 +431,14 @@ int main(int argc, char** argv) {
         }
         put_out(ITEM("other.txt", "other.txt", "2", "2026-12-20T09:30:00Z", "false") "\n]\n");
         return 0;
+    }
+    if (strcmp(mode, "vers/gone.txt") == 0 && strcmp(cmd, "lsjson") == 0 && !stat) {
+        log_json("error", "error listing: directory not found");
+        return 3;
+    }
+    if (strcmp(mode, "vers/gone.txt") == 0 && strcmp(cmd, "cat") == 0) {
+        put_out(version_at ? version_at : "now");
+        return version_at ? 0 : 3;
     }
     if (strncmp(mode, "vers/", 5) == 0 && strchr(mode + 5, '/') == NULL && strcmp(cmd, "lsjson") == 0 && !stat) {
         printf("[\n{\"Path\":\"%s\",\"Name\":\"%s\",\"Size\":5,\"ModTime\":\"2026-12-20T09:30:00Z\",\"IsDir\":false}\n]\n",

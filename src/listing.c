@@ -154,30 +154,275 @@ int listing_parse_remotes(const char* json, size_t len, void (*proc)(void* ctx, 
 /* "-v2006-01-02-150405-000": rclone's version suffix (lib/version, '.' before the milliseconds made '-') */
 #define VERSION_SUFFIX_LEN 23
 
+int listing_version_split(const char* name, char* base, size_t cap, uint64_t* ticks) {
+    if (!name || !base || cap == 0 || !ticks) return LISTING_VERSION_NONE;
+    *ticks          = 0;
+    size_t len      = strlen(name);
+    const char* dot = strrchr(name, '.');
+    size_t base_len = dot && dot != name ? (size_t)(dot - name) : len; /* ".file" is all base */
+    const char* v   = base_len >= VERSION_SUFFIX_LEN ? name + base_len - VERSION_SUFFIX_LEN : NULL;
+    static const char pattern[] = "-vdddd-dd-dd-dddddd-ddd";
+    for (size_t i = 0; v && i < VERSION_SUFFIX_LEN; ++i) {
+        if (pattern[i] == 'd' ? !(v[i] >= '0' && v[i] <= '9') : v[i] != pattern[i]) v = NULL;
+    }
+    Timestamp t = {0}; /* MSVC does not see that a NULL `v` returns first (C4701) */
+    if (v) {
+        char text[32];
+        snprintf(text, sizeof(text), "%.4s-%.2s-%.2sT%.2s:%.2s:%.2s.%.3sZ", v + 2, v + 7, v + 10, v + 13, v + 15,
+                 v + 17, v + 20);
+        if (!timestamp_parse(text, &t) || t.second == 60) v = NULL;
+    }
+    if (!v) { /* The name of a latest version */
+        if (len >= cap) return LISTING_VERSION_NONE;
+        memcpy(base, name, len + 1);
+        return LISTING_VERSION_LATEST;
+    }
+    /* The base before the suffix, then the extension */
+    size_t head = (size_t)(v - name), ext_len = len - base_len;
+    if (head + ext_len >= cap) return LISTING_VERSION_NONE;
+    memcpy(base, name, head);
+    memcpy(base + head, name + base_len, ext_len);
+    base[head + ext_len] = '\0';
+    *ticks               = t.utc_ticks;
+    return LISTING_VERSION_OLDER;
+}
+
 int listing_version_of(const char* name, const char* file, uint64_t* ticks) {
     if (!name || !file || !ticks) return LISTING_VERSION_NONE;
     *ticks = 0;
     if (strcmp(name, file) == 0) return LISTING_VERSION_LATEST;
-    size_t len       = strlen(name);
-    const char* dot  = strrchr(name, '.');
-    size_t base_len  = dot && dot != name ? (size_t)(dot - name) : len; /* ".file" is all base */
-    if (base_len < VERSION_SUFFIX_LEN) return LISTING_VERSION_NONE;
-    const char* v = name + base_len - VERSION_SUFFIX_LEN;
-    static const char pattern[] = "-vdddd-dd-dd-dddddd-ddd";
-    for (size_t i = 0; i < VERSION_SUFFIX_LEN; ++i) {
-        if (pattern[i] == 'd' ? !(v[i] >= '0' && v[i] <= '9') : v[i] != pattern[i]) return LISTING_VERSION_NONE;
+    char base[LISTING_NAME_BYTES];
+    if (listing_version_split(name, base, sizeof(base), ticks) == LISTING_VERSION_OLDER && strcmp(base, file) == 0) {
+        return LISTING_VERSION_OLDER;
     }
-    /* The rest must be `file`: the base before the suffix, then the extension */
-    size_t head = (size_t)(v - name), file_len = strlen(file), ext_len = len - base_len;
-    if (head + ext_len != file_len || memcmp(name, file, head) != 0 ||
-        memcmp(name + base_len, file + head, ext_len) != 0) {
-        return LISTING_VERSION_NONE;
+    *ticks = 0;
+    return LISTING_VERSION_NONE;
+}
+
+/* Appends to a bounded text; once full, nothing more is added (Text.full) */
+typedef struct {
+    char* out;
+    size_t cap, len;
+    int full;
+} Text;
+
+static void text_add(Text* t, const char* s, size_t n) {
+    if (t->full) return;
+    if (t->len + n + 1 > t->cap) {
+        t->full = 1;
+        return;
     }
-    char text[32];
-    snprintf(text, sizeof(text), "%.4s-%.2s-%.2sT%.2s:%.2s:%.2s.%.3sZ", v + 2, v + 7, v + 10, v + 13, v + 15, v + 17,
-             v + 20);
-    Timestamp t;
-    if (!timestamp_parse(text, &t) || t.second == 60) return LISTING_VERSION_NONE;
-    *ticks = t.utc_ticks;
-    return LISTING_VERSION_OLDER;
+    memcpy(t->out + t->len, s, n);
+    t->len += n;
+    t->out[t->len] = '\0';
+}
+
+static void text_str(Text* t, const char* s) {
+    text_add(t, s, strlen(s));
+}
+
+/*
+ * A value written by whoever stored the object, made safe to show: control characters and the
+ * characters that reorder text on screen (bidirectional overrides and isolates) become '?', and
+ * it is cut after LISTING_DETAIL_VALUE_BYTES bytes at a character's start
+ */
+#define LISTING_DETAIL_VALUE_BYTES 1024
+
+/* TRUE for a control character or one that changes the order text is shown in (`n` bytes of UTF-8) */
+/*
+ * TRUE for a character that can hide or fake text in the details: controls, line and paragraph
+ * separators, bidi marks, embeddings, overrides and isolates, zero-width and other invisible
+ * format characters, the soft hyphen, interlinear annotations and tags. `c` is one valid UTF-8
+ * sequence of `n` bytes.
+ */
+static int hides_text(const unsigned char* c, size_t n) {
+    uint32_t cp = n == 1   ? c[0]
+                  : n == 2 ? ((uint32_t)(c[0] & 0x1F) << 6) | (c[1] & 0x3F)
+                  : n == 3 ? ((uint32_t)(c[0] & 0x0F) << 12) | ((uint32_t)(c[1] & 0x3F) << 6) | (c[2] & 0x3F)
+                           : ((uint32_t)(c[0] & 0x07) << 18) | ((uint32_t)(c[1] & 0x3F) << 12) |
+                                 ((uint32_t)(c[2] & 0x3F) << 6) | (c[3] & 0x3F);
+    return cp < 0x20 || (cp >= 0x7F && cp <= 0x9F) || cp == 0xAD || cp == 0x61C || (cp >= 0x200B && cp <= 0x200F) ||
+           (cp >= 0x2028 && cp <= 0x202E) || (cp >= 0x2060 && cp <= 0x206F) || cp == 0xFEFF ||
+           (cp >= 0xFFF9 && cp <= 0xFFFB) || (cp >= 0xE0000 && cp <= 0xE007F);
+}
+
+static void text_value(Text* t, const char* s) {
+    size_t len = strlen(s), shown = 0;
+    for (size_t i = 0; i < len;) {
+        const unsigned char* c = (const unsigned char*)s + i;
+        size_t n = utf8_sequence(c, len - i);
+        int invalid = n == 0;
+        if (invalid) n = 1; /* Not UTF-8: shown as '?' */
+        if (shown + n > LISTING_DETAIL_VALUE_BYTES) {
+            text_str(t, "...");
+            return;
+        }
+        if (invalid || hides_text(c, n)) {
+            text_add(t, "?", 1);
+        } else {
+            text_add(t, (const char*)c, n);
+        }
+        shown += n;
+        i += n;
+    }
+}
+
+size_t listing_format_bytes(uint64_t bytes, char* out, size_t cap) {
+    static const char* const units[] = {"KiB", "MiB", "GiB", "TiB", "PiB", "EiB"};
+    if (!out || cap == 0) return 0;
+    int n;
+    if (bytes < 1024) {
+        n = snprintf(out, cap, "%llu bytes", (unsigned long long)bytes);
+    } else {
+        double v  = (double)bytes / 1024.0;
+        size_t u  = 0;
+        while (v >= 1024.0 && u + 1 < sizeof(units) / sizeof(units[0])) {
+            v /= 1024.0;
+            u++;
+        }
+        n = snprintf(out, cap, "%llu bytes (%.*f %s)", (unsigned long long)bytes, v < 10.0 ? 2 : v < 100.0 ? 1 : 0,
+                     v, units[u]);
+    }
+    if (n < 0 || (size_t)n >= cap) {
+        out[0] = '\0';
+        return 0;
+    }
+    return (size_t)n;
+}
+
+/* A scalar member as text: a string as it is, a number's lexeme, true or false; NULL otherwise */
+static const char* scalar_text(const JsonValue* v) {
+    if (!v) return NULL;
+    if (v->type == JSON_STRING || v->type == JSON_NUMBER) return v->text;
+    if (v->type == JSON_TRUE) return "true";
+    if (v->type == JSON_FALSE) return "false";
+    return NULL;
+}
+
+static void detail_line(Text* t, const char* label, const char* value) {
+    if (!value || value[0] == '\0') return;
+    text_str(t, label);
+    text_str(t, ": ");
+    text_value(t, value);
+    text_str(t, "\n");
+}
+
+#define LISTING_DETAIL_MEMBERS 64 /* Of Hashes and of Metadata each: more are left out */
+
+int listing_format_details(const char* json, size_t len, char* out, size_t cap) {
+    if (!json || !out || cap == 0) return 0;
+    out[0]       = '\0';
+    JsonDoc* doc = json_parse(json, len);
+    if (!doc) return 0;
+    const JsonValue* root = json_root(doc);
+    const JsonValue* dir  = json_object_get(root, "IsDir");
+    if (root->type != JSON_OBJECT || !dir || (dir->type != JSON_TRUE && dir->type != JSON_FALSE)) {
+        json_free(doc);
+        return 0;
+    }
+    Text t = {out, cap, 0, 0};
+    detail_line(&t, "Name", json_string(json_object_get(root, "Name")));
+    const JsonValue* bucket = json_object_get(root, "IsBucket");
+    text_str(&t, dir->type == JSON_TRUE ? (bucket && bucket->type == JSON_TRUE ? "Type: bucket\n" : "Type: folder\n")
+                                        : "Type: file\n");
+    unsigned long long size = 0;
+    if (dir->type == JSON_FALSE) {
+        char bytes[64];
+        if (json_u64(json_object_get(root, "Size"), &size) && listing_format_bytes(size, bytes, sizeof(bytes))) {
+            detail_line(&t, "Size", bytes);
+        } else {
+            text_str(&t, "Size: unknown\n");
+        }
+    }
+    detail_line(&t, "Modified", json_string(json_object_get(root, "ModTime")));
+    detail_line(&t, "MIME type", json_string(json_object_get(root, "MimeType")));
+    detail_line(&t, "Storage class", json_string(json_object_get(root, "Tier")));
+    detail_line(&t, "ID", json_string(json_object_get(root, "ID")));
+    detail_line(&t, "Original ID", json_string(json_object_get(root, "OrigID")));
+    const JsonValue* hashes = json_object_get(root, "Hashes");
+    unsigned shown          = 0;
+    for (const JsonValue* h = hashes && hashes->type == JSON_OBJECT ? hashes->child : NULL; h; h = h->next) {
+        const char* value = json_string(h);
+        if (!value || value[0] == '\0') continue;
+        if (++shown > LISTING_DETAIL_MEMBERS) break;
+        text_str(&t, "Hash ");
+        text_value(&t, h->key);
+        text_str(&t, ": ");
+        text_value(&t, value);
+        text_str(&t, "\n");
+    }
+    const JsonValue* meta = json_object_get(root, "Metadata");
+    shown                 = 0;
+    for (const JsonValue* m = meta && meta->type == JSON_OBJECT ? meta->child : NULL; m; m = m->next) {
+        const char* value = scalar_text(m);
+        if (!value) continue;
+        if (shown == 0) text_str(&t, "Metadata:\n");
+        if (++shown > LISTING_DETAIL_MEMBERS) {
+            text_str(&t, "  (more left out)\n");
+            break;
+        }
+        text_str(&t, "  ");
+        text_value(&t, m->key);
+        text_str(&t, ": ");
+        text_value(&t, value);
+        text_str(&t, "\n");
+    }
+    json_free(doc);
+    if (t.full) { /* Cut at a line's end, and say so */
+        size_t keep = t.len;
+        while (keep > 0 && out[keep - 1] != '\n') keep--;
+        static const char more[] = "(more left out)\n";
+        while (keep > 0 && keep + sizeof(more) > cap) {
+            keep--;
+            while (keep > 0 && out[keep - 1] != '\n') keep--;
+        }
+        if (keep + sizeof(more) <= cap) {
+            memcpy(out + keep, more, sizeof(more));
+        } else {
+            out[keep] = '\0';
+        }
+    }
+    return 1;
+}
+
+int listing_parse_size(const char* json, size_t len, uint64_t* count, uint64_t* bytes, uint64_t* sizeless) {
+    if (!json || !count || !bytes || !sizeless) return 0;
+    JsonDoc* doc = json_parse(json, len);
+    if (!doc) return 0;
+    const JsonValue* root = json_root(doc);
+    unsigned long long c = 0, b = 0, s = 0;
+    int ok = root->type == JSON_OBJECT && json_u64(json_object_get(root, "count"), &c) &&
+             json_u64(json_object_get(root, "bytes"), &b) && json_u64(json_object_get(root, "sizeless"), &s);
+    json_free(doc);
+    if (!ok) return 0;
+    *count    = c;
+    *bytes    = b;
+    *sizeless = s;
+    return 1;
+}
+
+int listing_parse_about(const char* json, size_t len, ListingAbout* out) {
+    if (!json || !out) return 0;
+    static const char* const names[] = {"total", "used", "trashed", "other", "free", "objects"};
+    uint64_t* fields[] = {&out->total, &out->used, &out->trashed, &out->other, &out->free, &out->objects};
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) *fields[i] = LISTING_SIZE_UNKNOWN;
+    JsonDoc* doc = json_parse(json, len);
+    if (!doc) return 0;
+    const JsonValue* root = json_root(doc);
+    int ok = root->type == JSON_OBJECT;
+    for (size_t i = 0; ok && i < sizeof(fields) / sizeof(fields[0]); ++i) {
+        const JsonValue* v = json_object_get(root, names[i]);
+        unsigned long long n = 0;
+        if (!v) continue; /* rclone leaves out what the remote does not tell */
+        if (v->type != JSON_NUMBER) {
+            ok = 0;
+        } else if (json_u64(v, &n) && n != LISTING_SIZE_UNKNOWN) {
+            *fields[i] = n;
+        } /* A negative number (free = total - used over quota) or a fraction: that one is unknown */
+    }
+    json_free(doc);
+    if (!ok) {
+        for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) *fields[i] = LISTING_SIZE_UNKNOWN;
+    }
+    return ok;
 }

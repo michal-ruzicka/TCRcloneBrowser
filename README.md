@@ -23,7 +23,8 @@ builds.
   a remote: no upload, delete, rename or mkdir. `F5`, `F3` and `Ctrl+Q` copy
   or show a file; everything else is refused.
 - **No rclone server, nothing listening.** Every listing and every copy is
-  its own `rclone lsjson` or `rclone cat` process, talking to the plugin over
+  its own `rclone lsjson` or `rclone cat` process (and `rclone size` or
+  `rclone about` when you ask for them), talking to the plugin over
   pipes. The plugin never starts `rclone rcd`, `serve` or `mount`, so no
   local port is opened that other programs on the computer could reach.
 - **Several rclone configuration files**, each under an alias of your
@@ -41,8 +42,13 @@ builds.
   for a date and time, and goes to the same folder as it was then (rclone's
   `--s3-version-at`, `--b2-version-at`), telling whether the bucket keeps
   earlier versions at all. On a file, **File versions** lists every version
-  of it, named by the time it was stored, to view or copy. See
+  of it, named by the time it was stored, to view or copy; **Deleted files**
+  lists the files deleted from a folder and when. See
   [Earlier Versions](#earlier-versions-altenter).
+- **Properties (`Alt+Enter`)** of a file: its size, times, MIME type,
+  storage class, hashes where the remote stores them, and its metadata; of
+  a folder, the size of everything below it (**Size**), and the space of the
+  remote (**Space**). See [Properties](#properties-altenter).
 - **Optional diagnostic log**, off by default, that never contains a
   password.
 - **Connection log toolbar** in Total Commander, with a Disconnect button
@@ -143,9 +149,10 @@ of the release commit. Details are in
   A copy is written to a temporary file next to the target and replaces the
   target only when rclone has delivered all of it.
 - **Alt+Enter** on a configuration folder shows its file and how its
-  password is given; inside an S3 or B2 remote it opens the dialog that shows
-  it [as of an earlier time](#earlier-versions-altenter), and leads to the
-  versions of a file.
+  password is given; inside a remote it opens the
+  [properties](#properties-altenter) of the folder or file, and in an S3 or
+  B2 remote shows it [as of an earlier time](#earlier-versions-altenter) and
+  leads to the versions of a file and to the deleted files of a folder.
 - **Ctrl+R** reads a folder again. A folder you enter again within
   `ListingCacheSeconds` (5 minutes by default) is shown from memory at once,
   without running rclone - on S3, listing a large folder can take rclone a
@@ -163,6 +170,31 @@ Remotes come from the configuration file only: remotes defined in
 as `:s3,provider=...:` are not shown. The plugin removes every `RCLONE_*`
 variable from the environment of the rclone it starts, so settings meant for
 your own command line cannot change what the plugin does.
+
+### Properties (`Alt+Enter`)
+
+`Alt+Enter` on a folder or file inside a remote opens its properties. On
+top, the details:
+
+- **of a file**, as `rclone lsjson --stat --metadata` reads them: size,
+  modification time, MIME type, storage class (`STANDARD`, `GLACIER`...),
+  and the metadata the remote keeps (on S3 `content-type`, `btime`, the
+  `x-amz-meta-*` values...). Hashes too on remotes that store them (`s3`,
+  `b2`, `azureblob`, `swift`, `drive`, `onedrive`, `dropbox`, `box`,
+  `pcloud`): elsewhere rclone would read the whole file to compute one. In
+  a folder as of a time, or on a version, it is the file as it was then.
+  Metadata is whatever whoever stored the file wrote: control characters
+  and characters that reverse the order text is shown in appear as `?`, and
+  each value is cut after 1 KB.
+- **of a folder**: its path; **`Size`** counts the files below it and their
+  size (`rclone size`, which lists every folder below it: on a large bucket
+  that takes long). **`Space`**, on a folder or file, reads the space of the
+  remote (`rclone about`: quota, used, free, trash), which S3 and B2 do not
+  tell. Both run while the dialog stays open, and the same button (`Stop`)
+  ends them; closing the dialog ends them too.
+
+Below follows the remote [as of an earlier time](#earlier-versions-altenter),
+where it is offered; elsewhere the dialog says why not.
 
 ### Earlier Versions (`Alt+Enter`)
 
@@ -182,8 +214,8 @@ The folder shows everything stored up to the end of that millisecond.
 Typed by hand, the zone may be left out (`[2026-12-01 14.30.00]`): it is
 then local time by Windows' rules.
 
-- **`Alt+Enter`** on a folder or file inside the remote opens a dialog: type
-  the date and time (`2026-12-01`, `2026-12-01 14:30`, with seconds and
+- **`Alt+Enter`** on a folder or file inside the remote opens its
+  properties, below the details: type the date and time (`2026-12-01`, `2026-12-01 14:30`, with seconds and
   milliseconds `2026-12-01 14:30:05.250`, and optionally a zone: `+01:00`,
   `-0500`, `Z`; without one it is local time), and it shows the folder that
   holds them. **`Go to folder`** (also `Enter`) has Total Commander open it,
@@ -230,17 +262,49 @@ latest report.docx                             5 120   20.12.2026 10:30
   `--use-server-modtime` gives them, without a request per version);
   `NoModTime` leaves the date column empty. On B2 the latest version shows
   its modification time.
-- A file deleted since has no `latest` entry; reach its versions from a
-  folder as of a time when it still existed (`Alt+Enter` there offers
-  `File versions` too).
+- When the file was deleted (an S3 deletion marker) is listed as
+  `<time> (deleted) <file>`, dated then. It holds no data and is not copied;
+  `Alt+Enter` on it proposes the millisecond before, to see the folder as it
+  was last. A file deleted and stored again has its `latest` entry after it.
+- A file deleted since has no `latest` entry; reach its versions from
+  [the folder's deleted files](#deleted-files), or from a folder as of a
+  time when it still existed (`Alt+Enter` there offers `File versions`
+  too), or type `<file>\` after the folder.
 - rclone lists every version of every file in that folder to find them,
   which on a folder with many files and versions takes a while; the result
   is kept like a folder's listing (`ListingCacheSeconds`).
 - Only for remotes of type `s3` and `b2` that `VersionAt` offers: through
   `crypt`, rclone cannot decrypt the names it gives versions. Elsewhere a
   file's path stays a file.
-- Delete markers (when a file was deleted) are not shown: rclone shows them
-  as empty files that cannot be told from an empty version.
+- rclone lists S3's deletion markers (`--s3-version-deleted`) as empty
+  versions. To tell them from a version that is empty, the plugin lists the
+  folder twice, without and with them: what only the second listing has is
+  a marker. A version stored empty between the two would be taken for one.
+  B2 hides the files it marks deleted from rclone's listing altogether, so
+  there is no deletion time on B2.
+
+#### Deleted Files
+
+On a folder (or a file, for its folder), the dialog's **`Deleted files`**
+button goes to the files deleted from it: the folder under
+`<remote> [deleted]`:
+
+```
+\\\TCRcloneBrowser\<alias>\<remote> [deleted]\<bucket>\docs\
+```
+
+It lists every folder that holds versions (also one whose files are all
+deleted) and every file without a latest version, as its last version: its
+size, dated when it was deleted (S3; on B2 when its last version was
+stored).
+
+- `F5` or `F3` copies or shows that last version, dated when it was stored.
+- `Alt+Enter` on it tells when it was deleted and its last version, proposes
+  that version's time for `Go to folder`, and `File versions` lists all its
+  versions.
+- One `rclone lsjson --s3-versions` of the folder (two on S3, for the
+  deletion markers), kept like any listing. Only where `File versions` is
+  offered: remotes of type `s3` and `b2` that `VersionAt` offers.
 
 `rclone backend versioning` *sets* a bucket's versioning when given one
 more argument. The plugin builds this command line from fixed text and the
@@ -415,11 +479,18 @@ The sample file explains every setting in detail.
 
 - Everything rclone prints - file names included - comes from the remote
   and is treated as untrusted: the JSON reader is strict, names that are not
-  valid UTF-8 or contain path separators are left out of listings, and a
-  name Windows would read differently (`a:b`, `CON`, `name.`) is never
-  written to disk.
+  valid UTF-8 or contain path separators are left out of listings, a name
+  Windows would read differently (`a:b`, `CON`, `name.`) is never written
+  to disk, and controls, bidi and invisible characters in the details of
+  `Alt+Enter` show as `?`.
 - The plugin copies a path only after rclone confirmed it is a file:
   `rclone cat` of a folder would write all the files below it into one.
+- Every rclone command the plugin runs only reads: `version`,
+  `listremotes`, `lsjson` (with `--stat`, `--metadata`, `--hash`, and the
+  S3/B2 options that list versions or show a time), `cat`, `size`, `about`
+  and `backend versioning` with nothing after the bucket. Each command line
+  is built from fixed text in one place (`rclone_cli.c`); nothing in the
+  settings is passed to rclone as an option.
 - rclone runs hidden, in a job object that ends it and everything it started
   when the plugin stops it, with only its pipes inherited, in its own folder
   rather than in Total Commander's current one.
