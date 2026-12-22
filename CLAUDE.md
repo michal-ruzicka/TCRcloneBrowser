@@ -198,9 +198,9 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   or a generic failure; exit codes 3/4 and "didn't find section in config
   file" mean PATH_NOT_FOUND. The message shown is the critical line, else the
   error line, else the first message.
-- Minimum rclone version: **1.75.1**, the version CI pins and tests (the
-  maintainer's choice; technically `listremotes --json` needs 1.68.0); `rclone version`
-  is read once per exe path, size and modification time. A program that does
+- Minimum rclone version: **1.75.1**, the version CI pins and tests besides
+  the latest release (the maintainer's choice; technically `listremotes --json`
+  needs 1.68.0); `rclone version` is read once per exe path, size and modification time. A program that does
   not print `rclone vX.Y.Z`, or does not answer in `VERSION_TIMEOUT_MS`, is
   refused (fail closed); ESC cancels the check (`check_config`).
 - Copies go to a temporary `~rc<thread>.tmp` (`CREATE_NEW`) next to the
@@ -269,8 +269,10 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   path `fk:<mode>`), `test_plugin_dll` (loads the DLL like Total Commander,
   with the fake and the real rclone). The live parts need `tmp\rclone.exe`
   (git-ignored; `[SKIP]` without it); CI fetches it pinned by SHA-256 as
-  `PINNED_RCLONE_*` - **never name an environment variable `RCLONE_*`** in CI
-  or tests, rclone reads them as options.
+  `PINNED_RCLONE_*` (the minimum version), and the job `rclone-latest` runs
+  the rclone tests again with rclone's latest release, checked by the pinned
+  signing key (the maintainer's rule: always test both) - **never name an
+  environment variable `RCLONE_*`** in CI or tests, rclone reads them as options.
 - Fuzz targets `fuzz_json.c`, `fuzz_listing.c` (libFuzzer, clang); CI runs
   the portable tests under ASan/UBSan on Linux and fuzzes each for a minute.
 - On Linux the whole suite cross-builds with the llvm-mingw toolchain and

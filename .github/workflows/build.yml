@@ -26,8 +26,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# rclone for the live tests (tmp\rclone.exe). Pinned by the SHA-256 of the
-# release ZIP from the release's SHA256SUMS, whose clearsigned GPG signature
+# The oldest rclone the plugin supports (RCLONE_MIN_VERSION in
+# src\rclone_cli.h), for the live tests (tmp\rclone.exe); the job
+# rclone-latest repeats them with rclone's latest release. Pinned by the
+# SHA-256 of the release ZIP from the release's SHA256SUMS, whose clearsigned GPG signature
 # was verified (key FBF737ECE9F8AB18604BD2AC93935E02FF3B54FA, Nick
 # Craig-Wood, from https://rclone.org/KEYS). Bump both together, in a commit
 # of their own.
@@ -135,6 +137,21 @@ jobs:
         shell: cmd
         run: build.cmd
 
+      # The test programs just built, for the job rclone-latest
+      - name: Upload test programs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TCRcloneBrowser-tests
+          path: |
+            build/x64/*.exe
+            build/x64/*.wfx64
+            build/x64/pluginst.inf
+            build/x86/*.exe
+            build/x86/*.wfx
+            build/x86/pluginst.inf
+          if-no-files-found: error
+          retention-days: 1
+
       # The fingerprints describe toolchain, libraries, options and hashes of
       # each bitness; compare them with a local build's when the ZIP hashes
       # differ (CONTRIBUTING.md, "When the hashes differ").
@@ -163,3 +180,68 @@ jobs:
           path: dist\*.zip
           if-no-files-found: error
           retention-days: 90
+
+  # The live tests again, with the latest release of rclone: it tells early
+  # when a new rclone breaks the plugin. The version cannot be pinned, so the
+  # signing key is: the ZIP must match the release's SHA256SUMS, signed with
+  # the key that also vouches for PINNED_RCLONE_ZIP_SHA256. A job of its own,
+  # so that this rclone never runs where the distributable ZIP is made.
+  rclone-latest:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      RELEASE_KEY: FBF737ECE9F8AB18604BD2AC93935E02FF3B54FA
+    steps:
+      - name: Download test programs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: TCRcloneBrowser-tests
+          path: build
+
+      # Only what gpg wrote out as signed content is used, and the version
+      # comes from there too. rclone.org/KEYS need not be trusted: the
+      # signature must be by RELEASE_KEY. If rclone changes its key, check the
+      # new one and update RELEASE_KEY.
+      - name: Fetch the latest rclone
+        shell: bash
+        run: |
+          export GNUPGHOME="$(mktemp -d)"
+          work="$(mktemp -d)"
+          releases=https://github.com/rclone/rclone/releases
+          get() { curl -sSfL --retry 3 -o "$1" "$2"; }
+          get "$work/KEYS" https://rclone.org/KEYS
+          get "$work/SHA256SUMS" "$releases/latest/download/SHA256SUMS"
+          gpg --batch --quiet --import "$work/KEYS"
+          gpg --batch --status-file "$work/status" --output "$work/signed" --decrypt "$work/SHA256SUMS"
+          grep -Eq "^\[GNUPG:\] VALIDSIG .*$RELEASE_KEY"$'\r?$' "$work/status" || { echo "SHA256SUMS is not signed by $RELEASE_KEY"; exit 1; }
+          grep -q '^\[GNUPG:\] GOODSIG ' "$work/status" || { echo "The signing key has expired or was revoked"; exit 1; }
+          line="$(tr -d '\r' < "$work/signed" | grep -E '^[0-9a-f]{64}  rclone-v[0-9]+\.[0-9]+\.[0-9]+-windows-amd64\.zip$')"
+          [ "$(wc -l <<< "$line")" -eq 1 ] || { echo "Not exactly one Windows ZIP in SHA256SUMS"; exit 1; }
+          zip="${line#*  }"
+          version="${zip#rclone-}"; version="${version%-windows-amd64.zip}"
+          get "$work/$zip" "$releases/download/$version/$zip"
+          (cd "$work" && sha256sum -c - <<< "$line")
+          mkdir -p tmp
+          mv "$work/$zip" tmp/rclone.zip
+          echo "Latest rclone: $version"
+
+      # Not in the step above: the runner's Git Bash has no unzip
+      - name: Unpack the latest rclone
+        shell: pwsh
+        run: |
+          Expand-Archive -Path tmp\rclone.zip -DestinationPath tmp\rclone
+          Copy-Item (Join-Path (Get-Item tmp\rclone\rclone-v*-windows-amd64).FullName 'rclone.exe') tmp\rclone.exe
+
+      # A skipped live test would pass without having tested anything
+      - name: Test with the latest rclone (x64 + x86)
+        shell: bash
+        run: |
+          tmp/rclone.exe version
+          for arch in x64 x86; do
+            for t in test_rclone_cli test_plugin_dll; do
+              echo "--- $t ($arch)"
+              "build/$arch/$t.exe" 2>&1 | tee test.log
+              if grep -F '[SKIP]' test.log; then echo "A test was skipped"; exit 1; fi
+            done
+          done

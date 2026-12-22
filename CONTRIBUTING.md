@@ -100,17 +100,23 @@ readable so you can see and trust every step.
 
 The GitHub Actions CI workflow runs `build.cmd` and `build.cmd check` on every
 push and pull request, with `rclone.exe` downloaded for the live tests and
-verified against a SHA-256 hash pinned in the workflow. A second job builds
-the portable parsers on Linux with clang's AddressSanitizer and
-UndefinedBehaviorSanitizer, runs their tests and fuzzes each for a minute. The workflow uploads the
-resulting ZIP as a downloadable artifact but does **not** publish GitHub
+verified against a SHA-256 hash pinned in the workflow. That is the oldest
+rclone the plugin supports. The job `rclone-latest` then runs the rclone and
+plugin tests again with the latest release of rclone, whatever it is at the
+time, so a run can start to fail without a change here: a new rclone then
+behaves differently. Its ZIP is accepted only if it matches a `SHA256SUMS`
+signed with rclone's release key, whose fingerprint is pinned in the workflow.
+Another job builds the portable parsers on Linux with clang's AddressSanitizer
+and UndefinedBehaviorSanitizer, runs their tests and fuzzes each for a minute.
+The workflow uploads the resulting ZIP as a downloadable artifact but does **not** publish GitHub
 Releases — that step is done locally after GPG-signing the artifact (see
 *Release process* below).
 
 All actions in the workflow are pinned to a full commit SHA. Dependabot is
 configured to open monthly PRs that bump those SHAs when upstream actions
 release new versions — do not update the SHAs by hand. The pinned `rclone`
-version is bumped by hand, together with its SHA-256, after verifying the
+version is bumped by hand, with `RCLONE_MIN_VERSION` and only to raise the
+minimum, together with its SHA-256, after verifying the
 release's signed `SHA256SUMS` (the workflow comment names the key). The rclone pins must not be named `RCLONE_*`: rclone reads such
 variables as its options.
 

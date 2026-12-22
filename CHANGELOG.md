@@ -58,4 +58,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (5 minutes) is shown from memory; `Ctrl+R` reads it anew.
 - **Optional diagnostic log** (`[Logging] LogPath`), off by default, without
   passwords.
-- Requires **rclone 1.75.1** or newer, the version it is tested with.
+- Requires **rclone 1.75.1** or newer; tested with that version and with the
+  latest release of rclone.
