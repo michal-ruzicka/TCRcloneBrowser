@@ -37,6 +37,12 @@ builds.
   in pages locked against paging and left out of crash dumps where Windows
   allows it, for 30 minutes by default, and handed only to the rclone
   process that needs it.
+- **S3 and B2 as of an earlier time:** `Alt+Enter` in a remote opens a dialog
+  for a date and time, and goes to the same folder as it was then (rclone's
+  `--s3-version-at`, `--b2-version-at`), telling whether the bucket keeps
+  earlier versions at all. On a file, **File versions** lists every version
+  of it, named by the time it was stored, to view or copy. See
+  [Earlier Versions](#earlier-versions-altenter).
 - **Optional diagnostic log**, off by default, that never contains a
   password.
 - **Connection log toolbar** in Total Commander, with a Disconnect button
@@ -137,7 +143,9 @@ of the release commit. Details are in
   A copy is written to a temporary file next to the target and replaces the
   target only when rclone has delivered all of it.
 - **Alt+Enter** on a configuration folder shows its file and how its
-  password is given.
+  password is given; inside an S3 or B2 remote it opens the dialog that shows
+  it [as of an earlier time](#earlier-versions-altenter), and leads to the
+  versions of a file.
 - **Ctrl+R** reads a folder again. A folder you enter again within
   `ListingCacheSeconds` (5 minutes by default) is shown from memory at once,
   without running rclone - on S3, listing a large folder can take rclone a
@@ -155,6 +163,89 @@ Remotes come from the configuration file only: remotes defined in
 as `:s3,provider=...:` are not shown. The plugin removes every `RCLONE_*`
 variable from the environment of the rclone it starts, so settings meant for
 your own command line cannot change what the plugin does.
+
+### Earlier Versions (`Alt+Enter`)
+
+S3 buckets with versioning, and B2 buckets, keep the earlier versions of
+what was changed or deleted. rclone shows a remote as it was at a given
+time (`--s3-version-at`, `--b2-version-at`), and so does the plugin, in a
+folder named after the remote and the time: local time, to the millisecond
+S3 and B2 record (shown only when not 0), and the zone, so that the hour
+repeated when clocks go back still names one moment:
+
+```
+\\\TCRcloneBrowser\<alias>\<remote> [2026-12-01 14.30.00 +0100]\<bucket>\...
+\\\TCRcloneBrowser\<alias>\<remote> [2026-12-01 14.30.00.250 +0100]\<bucket>\...
+```
+
+The folder shows everything stored up to the end of that millisecond.
+Typed by hand, the zone may be left out (`[2026-12-01 14.30.00]`): it is
+then local time by Windows' rules.
+
+- **`Alt+Enter`** on a folder or file inside the remote opens a dialog: type
+  the date and time (`2026-12-01`, `2026-12-01 14:30`, with seconds and
+  milliseconds `2026-12-01 14:30:05.250`, and optionally a zone: `+01:00`,
+  `-0500`, `Z`; without one it is local time), and it shows the folder that
+  holds them. **`Go to folder`** (also `Enter`) has Total Commander open it,
+  **`Copy to clipboard`** copies the path (paste it above the panel's file
+  list or after `cd `). An empty time names the remote as it is now; from a
+  folder as of a time, that time is proposed, else the current time.
+- The dialog says whether the bucket keeps earlier versions: for an S3
+  bucket the plugin asks rclone (`rclone backend versioning`, read only - see
+  below); a bucket that never had versioning would show what is there now,
+  less what was added since.
+- Browse, view (`F3`) and copy (`F5`) there as anywhere else; rclone itself
+  refuses to change anything in this mode.
+- Offered by default for remotes of type `s3` and `b2`. `VersionAt=` in
+  `[Config: <alias>]` names the remotes instead, of any type (a `crypt` or
+  `alias` remote over S3), or `no` for none (see [Configuration](#configuration)).
+- Total Commander does not let a plugin change the panel's folder from
+  *Properties*, so `Go to folder` uses the message other tools change its
+  folders with (`WM_COPYDATA` with the `CD` command), as TCResticBrowser
+  does; should a version of Total Commander not react to it, use
+  `Copy to clipboard`.
+
+#### The Versions of a File
+
+On a file, the dialog's **`File versions`** button goes to the folder of
+that file's versions: the file's own path followed by `\`
+(`...\<bucket>\docs\report.docx\`), as in TCResticBrowser. You can also
+type that path yourself. rclone lists the folder with its earlier versions
+(`--s3-versions`, `--b2-versions`), and the plugin keeps those of this file,
+named by the time each was stored, then the file's name:
+
+```text
+2026-07-01 11.00.00.000 +0200 report.docx      3 072   01.07.2026 11:00
+2026-12-01 13.00.00.250 +0100 report.docx      4 096   01.12.2026 13:00
+latest report.docx                             5 120   20.12.2026 10:30
+```
+
+- View (`F3`) or copy (`F5`) a version like any file: the plugin copies the
+  file as of the version's time, so the name you copy to is the version's
+  name; rename it as you like.
+- `Alt+Enter` on a version proposes its time, to the millisecond: `Go to
+  folder` then shows the whole folder as it was when this version was
+  stored.
+- The times are when each version was stored (the server's, as
+  `--use-server-modtime` gives them, without a request per version);
+  `NoModTime` leaves the date column empty. On B2 the latest version shows
+  its modification time.
+- A file deleted since has no `latest` entry; reach its versions from a
+  folder as of a time when it still existed (`Alt+Enter` there offers
+  `File versions` too).
+- rclone lists every version of every file in that folder to find them,
+  which on a folder with many files and versions takes a while; the result
+  is kept like a folder's listing (`ListingCacheSeconds`).
+- Only for remotes of type `s3` and `b2` that `VersionAt` offers: through
+  `crypt`, rclone cannot decrypt the names it gives versions. Elsewhere a
+  file's path stays a file.
+- Delete markers (when a file was deleted) are not shown: rclone shows them
+  as empty files that cannot be told from an empty version.
+
+`rclone backend versioning` *sets* a bucket's versioning when given one
+more argument. The plugin builds this command line from fixed text and the
+bucket's name, quoted as one argument after `--`, and nothing else; the
+tests check that no argument ever follows it.
 
 ### Encrypted Configuration Files
 
@@ -278,6 +369,9 @@ those stay in rclone's own configuration files.
   `DriveSharedWithMe`, `DriveTrashedOnly` (yes/no) and
   `DriveExportFormats=docx,xlsx,pdf` switch the `--drive-*` option of that
   name; give one configuration file a second alias to browse it both ways.
+  `VersionAt=<remotes>` (patterns, `yes` or `no`) names the remotes
+  `Alt+Enter` offers to show [as of an earlier time](#earlier-versions-altenter);
+  without it, those of type `s3` and `b2`.
   These settings switch a fixed list of rclone options; free-form options
   are not accepted.
 - **`RclonePath`**: which `rclone.exe` to use; without it, the one next to
@@ -340,8 +434,8 @@ The sample file explains every setting in detail.
 
 ## External Dependencies
 
-- **Windows** - the plugin imports only `KERNEL32.dll` and `CRYPT32.dll`
-  (for `CryptProtectMemory`) and links the C runtime statically, so no Visual
+- **Windows** - the plugin imports only `KERNEL32.dll`, `USER32.dll` (the
+  properties dialog, the clipboard and moving the panel) and `CRYPT32.dll` (for `CryptProtectMemory`) and links the C runtime statically, so no Visual
   C++ Redistributable is needed.
 - **[rclone](https://rclone.org)** ([github.com/rclone/rclone](https://github.com/rclone/rclone),
   MIT License) - run as an external `rclone.exe` process, never linked in.

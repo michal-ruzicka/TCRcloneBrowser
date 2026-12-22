@@ -715,10 +715,12 @@ typedef struct {
     int low_level_retries;
     BOOL drive_skip_gdocs, drive_skip_shortcuts, drive_shared_with_me, drive_trashed_only;
     WCHAR drive_export_formats[64];
+    BOOL version_at_auto;
+    WCHAR version_at[CONFIG_MAX_PATH];
     WCHAR error[CONFIG_ERROR_CHARS]; /* The first unusable setting */
     BOOL command_seen;                /* The first occurrence of each key wins */
     BOOL modtime_seen, no_modtime_seen, timeout_seen, retries_seen;
-    BOOL gdocs_seen, shortcuts_seen, shared_seen, trashed_seen, formats_seen;
+    BOOL gdocs_seen, shortcuts_seen, shared_seen, trashed_seen, formats_seen, version_at_seen;
 } SectionSettings;
 
 /* Sets the section's error, unless an earlier setting already did */
@@ -959,6 +961,12 @@ static void read_section_setting(SectionSettings* s, const WCHAR* key, const WCH
     } else if (_wcsicmp(key, L"DriveTrashedOnly") == 0) {
         if (!s->trashed_seen) s->drive_trashed_only = parse_yes(value);
         s->trashed_seen = TRUE;
+    } else if (_wcsicmp(key, L"VersionAt") == 0) {
+        if (!s->version_at_seen && value[0] != L'\0') {
+            s->version_at_auto = FALSE;
+            resolve_remote_patterns(s, key, value, ini_path, s->version_at);
+        }
+        s->version_at_seen = TRUE;
     } else if (_wcsicmp(key, L"DriveExportFormats") == 0) {
         if (!s->formats_seen) resolve_export_formats(s, value, ini_path);
         s->formats_seen = TRUE;
@@ -984,6 +992,7 @@ static SectionSettings* section_settings_for(SectionSettings** list, size_t* cou
     SectionSettings* s = &(*list)[(*count)++];
     memset(s, 0, sizeof(*s));
     s->low_level_retries = -1; /* rclone's default */
+    s->version_at_auto   = TRUE;
     wcsncpy_s(s->alias, MAX_PATH, alias, _TRUNCATE);
     return s;
 }
@@ -1003,6 +1012,8 @@ static void apply_section_settings(PluginConfig* config, const SectionSettings* 
         e->drive_shared_with_me = s->drive_shared_with_me;
         e->drive_trashed_only   = s->drive_trashed_only;
         wcscpy_s(e->drive_export_formats, _countof(e->drive_export_formats), s->drive_export_formats);
+        e->version_at_auto = s->version_at_auto;
+        wcscpy_s(e->version_at, CONFIG_MAX_PATH, s->version_at);
         if (e->settings_error[0] == L'\0') wcscpy_s(e->settings_error, CONFIG_ERROR_CHARS, s->error);
         return;
     }
@@ -1024,6 +1035,7 @@ static BOOL add_config_entry(PluginConfig* config, size_t* capacity, const WCHAR
     RcloneConfigEntry* e = &config->configs[config->config_count++];
     memset(e, 0, sizeof(*e));
     e->low_level_retries = -1; /* rclone's default */
+    e->version_at_auto   = TRUE;
     wcscpy_s(e->alias, MAX_PATH, alias);
     if (path) {
         resolve_setting_file(alias, L"[Configs]", path, config->ini_path, e->path, CONFIG_MAX_PATH, e->settings_error);

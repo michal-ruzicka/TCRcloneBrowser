@@ -1364,6 +1364,24 @@ static void test_config_sections(void) {
     EXPECT_TRUE(e && e->no_modtime[0] == L'\0' && e->connect_timeout_s == 0 && e->low_level_retries == -1 &&
                     !e->drive_skip_gdocs && e->drive_export_formats[0] == L'\0',
                 "An alias without them keeps rclone's defaults");
+    EXPECT_TRUE(e && e->version_at_auto && e->version_at[0] == L'\0', "VersionAt not given: by the remote's type");
+    config_free(&cfg);
+
+    /* VersionAt */
+    e = load_entry(plugin_dir,
+                   "[Configs]\r\nMine=rclone.conf\r\nOff=rclone.conf\r\nAll=rclone.conf\r\nEmpty=rclone.conf\r\n"
+                   "[Config: Mine]\r\nVersionAt=s3_*, crypt_s3\r\nVersionAt=no\r\n[Config: Off]\r\nVersionAt=no\r\n"
+                   "[Config: All]\r\nVersionAt=yes\r\n[Config: Empty]\r\nVersionAt=\r\n",
+                   L"Mine", &cfg);
+    EXPECT_TRUE(e && !e->version_at_auto && config_remote_matches(e->version_at, L"crypt_s3") &&
+                    config_remote_matches(e->version_at, L"S3_x") && !config_remote_matches(e->version_at, L"b2"),
+                "VersionAt=<patterns>: those remotes, the first occurrence wins");
+    e = config_find(&cfg, L"Off");
+    EXPECT_TRUE(e && !e->version_at_auto && !config_remote_matches(e->version_at, L"s3_x"), "VersionAt=no: none");
+    e = config_find(&cfg, L"All");
+    EXPECT_TRUE(e && !e->version_at_auto && config_remote_matches(e->version_at, L"anything"), "VersionAt=yes: all");
+    e = config_find(&cfg, L"Empty");
+    EXPECT_TRUE(e && e->version_at_auto, "VersionAt= (empty): as not given");
     config_free(&cfg);
     static const struct { const char* line; const WCHAR* in_error; const char* what; } bad_options[] = {
         {"ConnectTimeoutSeconds=0", L"from 1 to 86400", "A connect timeout of 0"},

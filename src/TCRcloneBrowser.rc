@@ -5,15 +5,41 @@
  *    found in the WFX DLL and displays it next to "TCRcloneBrowser" in Network Neighborhood.
  * 2. Version resource (VS_VERSION_INFO): displayed in Windows Explorer / Total Commander
  *    file properties ("Details" tab).
+ * 3. The dialog showing a remote as of an earlier time (IDD_AS_OF): Total Commander's own
+ *    dialogs (RequestProc) offer no button of the plugin's choosing.
  */
 
 /* UTF-8 source: the copyright notice below contains non-ASCII characters */
 #pragma code_page(65001)
 
 #include <windows.h>
-#include "version.h"
+#include "version.h"
+#include "resource.h"
+
+1 ICON "TCRcloneBrowser.ico"
 
-1 ICON "TCRcloneBrowser.ico"
+/*
+ * Laid out like TCResticBrowser's dialog of a file's versions: Segoe UI 9 (the message font of
+ * Windows since Vista), "Go to folder" the default button, first. The time field has the focus;
+ * the folder below follows what is typed (as_of_proc() in main.c), and the caption and the texts
+ * of IDC_AS_OF_WHAT and IDC_AS_OF_NOTE are set at run time.
+ */
+IDD_AS_OF DIALOGEX 0, 0, 320, 158
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "As of"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "", IDC_AS_OF_WHAT, 7, 7, 306, 18
+    EDITTEXT        IDC_AS_OF_TIME, 7, 27, 130, 13, ES_AUTOHSCROLL
+    LTEXT           "YYYY-MM-DD HH:MM:SS[.mmm] [+HH:MM]; without a zone local time; empty: as it is now", -1, 143, 26, 170, 18
+    LTEXT           "", IDC_AS_OF_NOTE, 7, 50, 306, 28
+    LTEXT           "Shown in this folder:", -1, 7, 82, 306, 10
+    EDITTEXT        IDC_AS_OF_PATH, 7, 94, 306, 34, ES_MULTILINE | ES_READONLY | WS_VSCROLL
+    PUSHBUTTON      "File &versions", IDC_AS_OF_VERSIONS, 7, 137, 60, 14
+    DEFPUSHBUTTON   "&Go to folder", IDC_AS_OF_GO, 123, 137, 56, 14
+    PUSHBUTTON      "&Copy to clipboard", IDC_AS_OF_COPY, 183, 137, 76, 14
+    PUSHBUTTON      "Close", IDCANCEL, 263, 137, 50, 14
+END
 
 #ifdef _DEBUG
 #define VER_FILEFLAGS VS_FF_DEBUG

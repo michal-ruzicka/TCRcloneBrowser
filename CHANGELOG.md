@@ -30,6 +30,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fail fast for browsing:** `[Config: <alias>] ConnectTimeoutSeconds` and
   `LowLevelRetries` (`--contimeout`, `--low-level-retries`), so an
   unreachable server does not hold the panel for minutes.
+- **S3 and B2 as of an earlier time:** `Alt+Enter` inside a remote opens a
+  dialog for a date and time and goes to the folder
+  `<remote> [YYYY-MM-DD HH.MM.SS[.mmm] +HHMM]` (to the millisecond, with the
+  zone), listed and copied with `--s3-version-at` / `--b2-version-at`. For
+  an S3 bucket the dialog says whether it keeps earlier versions (`rclone
+  backend versioning`, run only as a fixed, read-only command line).
+  `[Config: <alias>] VersionAt` chooses the remotes; by default those of
+  type `s3` and `b2`.
+- **The versions of a file:** on a file, the dialog's `File versions` goes
+  to `<file>\`, which lists every version of it (`--s3-versions`,
+  `--b2-versions`) named by the time it was stored; view or copy one, or
+  `Alt+Enter` on it to see its folder as of that moment.
 - **Google Drive settings** per alias: `DriveSkipGdocs`,
   `DriveSkipShortcuts`, `DriveSharedWithMe`, `DriveTrashedOnly`,
   `DriveExportFormats`. The INI only switches a fixed list of options; it

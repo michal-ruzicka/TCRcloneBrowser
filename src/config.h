@@ -37,6 +37,8 @@ typedef struct {
     BOOL drive_shared_with_me;                /* DriveSharedWithMe */
     BOOL drive_trashed_only;                  /* DriveTrashedOnly */
     WCHAR drive_export_formats[64];           /* DriveExportFormats: letters, digits and ','; empty: default */
+    BOOL version_at_auto;                     /* VersionAt not given: offered for remotes of type s3 and b2 */
+    WCHAR version_at[CONFIG_MAX_PATH];        /* VersionAt: patterns as server_modtime, any type ("": none) */
     WCHAR settings_error[CONFIG_ERROR_CHARS]; /* Why the configuration cannot be used (an unusable path or
                                                  setting); its folder then shows this. Empty when fine */
 } RcloneConfigEntry;
@@ -184,6 +186,9 @@ BOOL config_is_plain_local_path(const WCHAR* path);
  *   - DriveSkipGdocs, DriveSkipShortcuts, DriveSharedWithMe, DriveTrashedOnly: yes/true/on/1 add
  *     the --drive-* option of that name. DriveExportFormats: --drive-export-formats, spaces
  *     dropped; anything but letters, digits and ',' (or more than 63 characters) is an error.
+ *   - VersionAt: the remotes Alt+Enter offers to show as of an earlier time (rclone
+ *     --s3-version-at / --b2-version-at), patterns as ServerModTime, for remotes of any type (a
+ *     crypt or alias remote over S3 or B2); no: none. Not given (or empty): remotes of type s3 and b2.
  *   An unusable value sets the entry's settings_error. rclone itself has no other way than a
  *   command to read the password, so the plugin offers none either (no password file).
  * Returns TRUE when the INI file was read. Caller must release allocated resources via config_free().

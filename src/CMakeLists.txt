@@ -59,7 +59,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 if(MSVC)
     # Drop CMake's default list of Win32 import libraries: the plugin imports
-    # only KERNEL32.dll and CRYPT32.dll (CLAUDE.md), and
+    # only KERNEL32.dll, USER32.dll and CRYPT32.dll (CLAUDE.md), and
     # every other system library is named explicitly on the target that needs it.
     set(CMAKE_C_STANDARD_LIBRARIES "kernel32.lib")
 
@@ -123,7 +123,7 @@ if(NOT RCLONE_WFX_ASAN)
         PREFIX ""
         SUFFIX "${RCLONE_WFX_SUFFIX}"
     )
-    target_link_libraries(TCRcloneBrowser PRIVATE crypt32)  # CryptProtectMemory
+    target_link_libraries(TCRcloneBrowser PRIVATE user32 crypt32)  # The "as of" dialog; CryptProtectMemory
 endif()
 
 # ---------------------------------------------------------------------------
@@ -137,10 +137,10 @@ add_executable(test_json tests/test_json.c json.c)
 add_executable(test_listing tests/test_listing.c listing.c timestamp.c json.c)
 
 add_executable(test_config tests/test_config.c $<TARGET_OBJECTS:rclone_core>)
-target_link_libraries(test_config PRIVATE crypt32)
+target_link_libraries(test_config PRIVATE user32 crypt32)
 
 add_executable(test_rclone_cli tests/test_rclone_cli.c $<TARGET_OBJECTS:rclone_core>)
-target_link_libraries(test_rclone_cli PRIVATE shell32 crypt32)  # CommandLineToArgvW, CryptProtectMemory
+target_link_libraries(test_rclone_cli PRIVATE user32 shell32 crypt32)  # CommandLineToArgvW, CryptProtectMemory
 # Stand-in for rclone.exe, started by test_rclone_cli from its own folder
 add_executable(fake_rclone tests/fake_rclone.c)
 add_dependencies(test_rclone_cli fake_rclone)
@@ -148,6 +148,7 @@ add_dependencies(test_rclone_cli fake_rclone)
 # Black-box test: loads the plugin like Total Commander does and links no
 # plugin code; it drives the plugin with fake_rclone (and tmp\rclone.exe).
 add_executable(test_plugin_dll tests/test_plugin_dll.c)
+target_link_libraries(test_plugin_dll PRIVATE user32)  # Answers the plugin's dialog, reads the clipboard
 add_dependencies(test_plugin_dll fake_rclone)
 if(NOT RCLONE_WFX_ASAN)
     add_dependencies(test_plugin_dll TCRcloneBrowser)

@@ -61,11 +61,14 @@ because Total Commander enables an operation as soon as its symbol exists.
   `LowLevelRetries` (fail fast while browsing), `DriveSkipGdocs`,
   `DriveSkipShortcuts`, `DriveSharedWithMe`, `DriveTrashedOnly`,
   `DriveExportFormats` (per alias: a second alias on the same file browses
-  it differently). Each maps to one option in `RcloneOptions`
+  it differently), `VersionAt` (remotes offered as of a time; default: types
+  s3 and b2). Each maps to one option in `RcloneOptions`
   (`rclone_cli.c` writes it; export formats are re-checked there). Filters
   (`--exclude`, `--max-age`) are left out on purpose: rclone applies them
   after the backend sent the whole folder (only name filters spare S3's
-  per-object HEAD, which ServerModTime/NoModTime already do). The
+  per-object HEAD, which ServerModTime/NoModTime already do). rclone already
+  lists one folder with S3's `prefix=<path>/` and `delimiter=/`, so the
+  folder's own prefix needs nothing from the plugin. The
   first occurrence of a key wins. Options reaching rclone are a fixed list;
   never pass free-form flags from the INI.
 - Path settings: environment variables expanded (an unset variable is an
@@ -100,7 +103,41 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
 - Every run gets `--config "<file>"` (when set), `--ask-password=false` and
   `--use-json-log`, the subcommand, then `--` before the remote path. The
   allowed subcommands are exactly `version`, `listremotes`, `lsjson`,
-  `lsjson --stat` and `cat`; add none that writes or listens.
+  `lsjson --stat`, `cat` and `backend versioning -- <remote>:<bucket>`
+  (`lsjson` also with `--s3-versions --b2-versions`); add
+  none that writes or listens. **`backend versioning` sets versioning when
+  given one more argument** (rclone 1.75.1 `setGetVersioning`: writes with
+  exactly one): its command line is fixed in `rclone_bucket_versioning`,
+  `RcloneOptions.version_at` is not passed to it, and `fake_rclone` prints
+  `VERSIONING SET` for anything after the target, which the tests check.
+  `--s3-version-at` makes rclone refuse writes but not backend commands.
+- **As of a time** (`main.c`, `show_as_of`): the remote component
+  `<remote> [YYYY-MM-DD HH.MM.SS[.mmm][ +HHMM]]` (no zone: local; rclone
+  forbids `[` in remote names; `timestamp_parse_label`) adds
+  `--s3-version-at` and `--b2-version-at` to every run below it, as UTC
+  `...SS.mmm999999Z`: the end of the labelled millisecond, because rclone
+  compares `LastModified.After(t)` and a backend may record finer than the
+  millisecond rclone's version names carry. The dialog always writes the
+  zone (the repeated hour at DST's end); a path whose remote is not
+  offered (`check_as_of`) is refused with the reason. `Alt+Enter` inside a remote opens `IDD_AS_OF` (own dialog:
+  RequestProc offers no buttons of the plugin's choosing), which goes there
+  with `WM_COPYDATA "CD"` as in TCResticBrowser (Total Commander ignores
+  `FS_EXEC_SYMLINK` from "properties"). Remote types come from
+  `listremotes --json`, cached per file and remote with the listings.
+- **Versions of a file**: a file's path used as a folder (`<file>\`, as in
+  TCResticBrowser) lists `lsjson --s3-versions --b2-versions
+  --use-server-modtime` of its folder, keeping `listing_version_of` matches
+  (rclone's `-vYYYY-MM-DD-HHMMSS-mmm` before the extension, UTC), named
+  `<label with ms and zone> <file>` and `latest <file>`. That the path is a
+  file comes from the parent's cached listing, else `list_operation`
+  (`names_file`). Only s3/b2 types offered by VersionAt
+  (`versions_offered`; crypt cannot decrypt versioned names). Copying a
+  version is `cat` of the file with `--s3-version-at` at the version's time;
+  a version name is trusted only from a cached listing marked `versions`,
+  else after `lsjson --stat` shows its folder is a file. rclone refuses
+  `--s3-versions` with `--s3-version-at` (`format_options` too). S3 delete
+  markers (`--s3-version-deleted`) are not shown: indistinguishable from
+  empty versions in lsjson.
 - **Remote names** are validated (`listing_remote_name_valid`): ASCII
   letters, digits, `_ . + @ -` and spaces (non-ASCII left to rclone), no
   leading `-` or space, no trailing space, so on-the-fly backends
@@ -109,7 +146,8 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   components must pass `listing_name_usable` (separators, invalid UTF-8,
   only dots and spaces, 766+ bytes are refused); names that fail are left
   out of listings. They may hold controls and bidi characters: the log
-  flattens line breaks, and a copy's whole local path must pass
+  flattens line breaks, `go_to_folder` refuses controls (`\r` ends a "CD"
+  path), and a copy's whole local path must pass
   `config_is_plain_local_path` (TC creates the folders of a copied folder
   from remote names).
 - **Listing cache** (`main.c`): FsFindFirstW shows a folder entered again
@@ -178,7 +216,7 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
 | `src/config.c` | INI lookup and parsing, `[Config: <alias>]`, `rclone.exe` resolution, `PasswordCommand` splitting |
 | `src/rclone_cli.c` | Process launch, environment, pipes, timeouts, failure classification, the five commands |
 | `src/listing.c` | Portable C11 (no Win32): `lsjson` stream and items, `listremotes --json`, name validation |
-| `src/json.c`, `src/timestamp.c` | Portable: strict JSON reader with arena, RFC 3339 to FILETIME ticks |
+| `src/json.c`, `src/timestamp.c` | Portable: strict JSON reader with arena; RFC 3339 to FILETIME ticks, "as of" labels and rclone's version time |
 | `src/log.c` | Optional diagnostic log (UTF-8, appended) |
 | `src/TCRcloneBrowser.def` | The 15 exports; `test_plugin_dll` asserts the exact surface |
 | `src/pluginst.inf` | `version=` is the single source of the version (`version.h.in`) |
@@ -192,7 +230,8 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   `setup-build-environment-example.cmd` - bump them together.
 - MSVC: `/W4 /WX /we4013 /permissive- /GS /utf-8 /Brepro`,
   `/experimental:deterministic`, `/pathmap`, linker `/BREPRO /DYNAMICBASE
-  /NXCOMPAT`, static CRT. Imports only `KERNEL32.dll` and `CRYPT32.dll`;
+  /NXCOMPAT`, static CRT. Imports only `KERNEL32.dll`, `USER32.dll` (the
+  dialog) and `CRYPT32.dll`;
   CMake replaces the default import list with `kernel32.lib`, so name every
   other library on the target that needs it. Keep functions below the 16 KB
   stack of `/analyze` C6262 (large buffers `static`), initialize structures

@@ -122,7 +122,7 @@ are not shipped in the ZIP) and run from the repository root:
 | Program | Scope |
 |---|---|
 | `test_json` | The JSON reader on its own: malformed input, escapes, surrogates, exact 64-bit integers, the nesting limit, pinned JSONTestSuite edge cases |
-| `test_listing` | The parsers of rclone's output (portable C, also builds with gcc/clang and sanitizers): `lsjson` items and the line-by-line stream, `listremotes --json`, file and remote name validation |
+| `test_listing` | The parsers of rclone's output (portable C, also builds with gcc/clang and sanitizers): `lsjson` items and the line-by-line stream, `listremotes --json`, file and remote name validation, version names |
 | `test_config` | `TCRcloneBrowser.ini` lookup and parsing, `[Configs]` and `[Config: <alias>]` (the password command, rclone's command-line splitting, environment variables), `rclone.exe` resolution (never from the current directory), root listing |
 | `test_rclone_cli` | Argument quoting and remote paths, child-process handling with a fake `rclone` stand-in (`fake_rclone.exe`): arguments, the environment (`RCLONE_*` stripped, the password passed), failure classification, timeouts, ESC, the job object, the version check, listings, copies through a temporary file; live tests against `tmp\rclone.exe` |
 | `test_plugin_dll` | Loads the built DLL like Total Commander does: exact export and import tables, icon and version resources, INI lookup, navigation and copying through the WFX API with `fake_rclone.exe` (password prompts, remembering and forgetting, password command, refused settings and rclone versions) and with `tmp\rclone.exe` |
@@ -400,10 +400,16 @@ Total Commander process
     │                                    kept for ListingCacheSeconds: entering a folder again
     │                                    shows it from memory (listed twice in a row = Ctrl+R:
     │                                    read again), copying tells files from folders
+    │                                \<alias>\<remote> [<time>]\… -> the same with
+    │                                    --s3-version-at/--b2-version-at; <file>\ ->
+    │                                    lsjson --s3-versions --b2-versions
     ├── FsGetFileW                   rclone cat, after the listing or rclone lsjson --stat
     │                                said it is a file -> temporary file -> atomic
     │                                replace of the target (F5, F3, Ctrl+Q)
-    ├── FsExecuteFileW               the forget entry
+    ├── FsExecuteFileW               "properties" (Alt+Enter): dialog IDD_AS_OF with the time
+    │                                to go to (backend versioning reads the bucket's state)
+    │                                and File versions, which move the panel with
+    │                                WM_COPYDATA "CD"; the forget entry
     ├── RequestProcW (TC callback)   password of an encrypted configuration file, kept
     │                                in protected memory per alias, passed as
     │                                RCLONE_CONFIG_PASS (with a PasswordCommand rclone
@@ -420,8 +426,8 @@ Total Commander process
 | `main.c` | `DllMain`, the exported WFX entry points, virtual path routing, password sessions, listing cache |
 | `config.c` | `TCRcloneBrowser.ini` lookup and parsing, `[Configs]` and `[Config: <alias>]`, `rclone.exe` resolution |
 | `rclone_cli.c` | `CreateProcessW` with an explicit handle list, environment block (`RCLONE_*` stripped) and job object, pipes (streamed line by line), timeouts and cancellation, failure classification, the version check |
-| `listing.c` | `rclone lsjson` and `listremotes --json` output, file and remote name validation (portable C11, no Win32) |
-| `timestamp.c` | RFC 3339 timestamps as rclone writes them, to FILETIME ticks (portable C11, no Win32) |
+| `listing.c` | `rclone lsjson` and `listremotes --json` output, file and remote name validation, version names (portable C11, no Win32) |
+| `timestamp.c` | RFC 3339 timestamps as rclone writes them, the "as of" labels of folders and versions, rclone's `--s3-version-at` time (portable C11, no Win32) |
 | `json.c` | Strict read-only JSON reader (portable C11, no Win32) |
 | `log.c` | Optional diagnostic log (`[Logging] LogPath`) |
 
@@ -432,7 +438,11 @@ exported (`src\TCRcloneBrowser.def`, enforced by `test_plugin_dll`), so Total
 Commander itself disables writing into the plugin; `F6` move arrives as
 `FsGetFileW` with `FS_COPYFLAGS_MOVE` and is refused. The plugin runs no
 rclone subcommand that writes: `version`, `listremotes`, `lsjson` (also
-`--stat`) and `cat` only.
+`--stat` and the S3/B2 version options), `cat` and
+`backend versioning -- <remote>:<bucket>`.
+That last one sets versioning when given one more argument, so its command
+line is fixed in `rclone_bucket_versioning` with nothing after the bucket,
+and `fake_rclone` reports anything after it, which the tests check.
 
 **Untrusted names:** file names come from the remote. Entries whose name is
 not a single Windows path component (it contains `\` or `/`, is not valid

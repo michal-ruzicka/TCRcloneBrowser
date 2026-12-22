@@ -28,6 +28,8 @@
 #include "rclone_cli.h"
 #include "log.h"
 #include "version.h"
+#include "resource.h"
+#include "timestamp.h"
 
 /* Longest configuration password, in characters with its NUL (a whole number of CryptProtectMemory blocks) */
 #define SESSION_MAX_PASSWORD  512
@@ -46,6 +48,7 @@
 
 /* Host callbacks supplied by Total Commander in FsInitW */
 static int            g_PluginNr     = 0;
+static HMODULE        g_Module       = NULL; /* This DLL: its dialog */
 static tProgressProcW g_ProgressProc = NULL;
 static tLogProcW      g_LogProc      = NULL;
 static tRequestProcW  g_RequestProc  = NULL;
@@ -438,6 +441,7 @@ typedef struct {
     WIN32_FIND_DATAW* items; /* Heap */
     size_t count;
     ULONGLONG listed_at;     /* GetTickCount64() */
+    BOOL versions;           /* The folder of a file's versions ("<label> <name>", "latest <name>") */
 } CachedFolder;
 
 static CachedFolder g_ListingCache[LISTING_CACHE_FOLDERS];
@@ -470,7 +474,10 @@ static void listing_cache_forget(const WCHAR* alias) {
     ReleaseSRWLockExclusive(&g_ListingLock);
 }
 
+static void type_cache_clear(void);
+
 static void listing_cache_clear(void) {
+    type_cache_clear();
     AcquireSRWLockExclusive(&g_ListingLock);
     g_ListingGeneration++;
     for (int i = 0; i < LISTING_CACHE_FOLDERS; ++i) cached_folder_free(&g_ListingCache[i]);
@@ -503,7 +510,7 @@ static WCHAR* dup_folder_name(const WCHAR* folder) {
  * `generation`
  */
 static void listing_cache_put(const WCHAR* folder, const WCHAR* config_path, const WIN32_FIND_DATAW* items, size_t count,
-                              ULONGLONG generation) {
+                              ULONGLONG generation, BOOL versions) {
     if (g_ListingCacheMs == 0 || count > LISTING_CACHE_MAX_ENTRIES) return;
     WCHAR* name            = dup_folder_name(folder);
     WCHAR* conf            = _wcsdup(config_path);
@@ -543,14 +550,17 @@ static void listing_cache_put(const WCHAR* folder, const WCHAR* config_path, con
     slot->items       = copy;
     slot->count     = count;
     slot->listed_at = GetTickCount64();
+    slot->versions  = versions;
     ReleaseSRWLockExclusive(&g_ListingLock);
 }
 
 /*
- * The entry `name` of the cached listing of `folder` into *out, while the listing is fresh. Names
- * and folders compare exactly: on most remotes "a.txt" and "A.txt" are two files.
+ * The entry `name` of the cached listing of `folder` into *out, while the listing is fresh, and
+ * (`versions` non-NULL) whether that is the folder of a file's versions. Names and folders compare
+ * exactly: on most remotes "a.txt" and "A.txt" are two files.
  */
-static BOOL listing_cache_find(const WCHAR* folder, const WCHAR* config_path, const WCHAR* name, WIN32_FIND_DATAW* out) {
+static BOOL listing_cache_find(const WCHAR* folder, const WCHAR* config_path, const WCHAR* name, WIN32_FIND_DATAW* out,
+                               BOOL* versions) {
     BOOL found = FALSE;
     AcquireSRWLockShared(&g_ListingLock);
     ULONGLONG now = GetTickCount64();
@@ -562,6 +572,7 @@ static BOOL listing_cache_find(const WCHAR* folder, const WCHAR* config_path, co
             if (wcscmp(f->items[k].cFileName, name) == 0) {
                 *out  = f->items[k];
                 found = TRUE;
+                if (versions) *versions = f->versions;
                 break;
             }
         }
@@ -848,9 +859,175 @@ typedef enum {
 typedef struct {
     WfxPathLevel level;
     WCHAR alias[MAX_PATH];
-    WCHAR remote[MAX_PATH];
+    WCHAR remote[MAX_PATH];                    /* The remote's name, without an "as of" label */
+    WCHAR remote_folder[MAX_PATH];             /* The component as written: "<remote>[ [<label>]]" */
+    WCHAR version_at[RCLONE_VERSION_AT_CHARS]; /* "<remote> [<label>]": the label's time for rclone; "": now */
+    ULONGLONG as_of_ticks;                     /* The label's instant (FILETIME ticks, UTC), when version_at is set */
+    int as_of_offset;                          /* Its zone: written, else the local one then (minutes east of UTC) */
     const WCHAR* subpath; /* Below the remote: L"" or "\..." (points into the caller's path) */
 } WfxParsedPath;
+
+/*
+ * A remote shown as of an earlier time is the folder "<remote> [<label>]", the label
+ * "YYYY-MM-DD HH.MM.SS[.mmm] +HHMM" (timestamp_parse_label, strict): to the millisecond S3 and B2
+ * record, and with the zone, so that the hour a clock is put back names one instant. Without the
+ * zone (typed) it is local time. No ':' (no file name may hold one). rclone allows no '[' in a
+ * remote name, so the label cannot be part of one.
+ */
+#define AS_OF_LABEL_CHARS 40 /* "YYYY-MM-DD HH:MM:SS.mmm +HH:MM" and room */
+/* "YYYY-MM-DD HH.MM.SS.mmm +HHMM": the label of a version (timestamp_format_label, TIMESTAMP_LABEL_MS) */
+#define VERSION_LABEL_LEN 29
+/* The latest version of a file in the folder of its versions: "latest <name>" */
+#define VERSION_LATEST L"latest"
+
+static ULONGLONG filetime_ticks(const FILETIME* ft) {
+    return ((ULONGLONG)ft->dwHighDateTime << 32) | ft->dwLowDateTime;
+}
+
+/* The zone offset (minutes east of UTC) of local time at `utc_ticks`; 0 when Windows cannot tell */
+static int local_offset_at(ULONGLONG utc_ticks) {
+    ULONGLONG whole = utc_ticks - utc_ticks % 10000000ULL;
+    FILETIME ft     = {(DWORD)(whole & 0xFFFFFFFFULL), (DWORD)(whole >> 32)};
+    FILETIME local_ft = {0, 0}; /* Filled by calls: MSVC's C4701 cannot tell */
+    SYSTEMTIME utc = {0}, local = {0};
+    if (!FileTimeToSystemTime(&ft, &utc) || !SystemTimeToTzSpecificLocalTime(NULL, &utc, &local) ||
+        !SystemTimeToFileTime(&local, &local_ft)) {
+        return 0;
+    }
+    return (int)(((LONGLONG)filetime_ticks(&local_ft) - (LONGLONG)whole) / 600000000LL);
+}
+
+/*
+ * The text of a label (ASCII only, at most 63 characters) as an instant: *ticks UTC, *offset its
+ * zone (written, else local); local time without a zone is placed by Windows' rules for the zone
+ */
+static BOOL parse_label(const WCHAR* text, size_t len, BOOL strict, ULONGLONG* ticks, int* offset) {
+    char ascii[64];
+    if (len >= sizeof(ascii)) return FALSE;
+    for (size_t i = 0; i < len; ++i) {
+        if (text[i] == 0 || text[i] > 0x7E) return FALSE;
+        ascii[i] = (char)text[i];
+    }
+    Timestamp t;
+    if (!timestamp_parse_label(ascii, len, strict ? 1 : 0, &t)) return FALSE;
+    if (t.has_zone) {
+        *ticks  = t.utc_ticks;
+        *offset = t.offset_minutes;
+        return TRUE;
+    }
+    SYSTEMTIME local = {(WORD)t.year, (WORD)t.month, 0, (WORD)t.day, (WORD)t.hour, (WORD)t.minute, (WORD)t.second, 0};
+    SYSTEMTIME utc = {0};
+    FILETIME ft    = {0, 0};
+    if (!TzSpecificLocalTimeToSystemTime(NULL, &local, &utc) || !SystemTimeToFileTime(&utc, &ft)) return FALSE;
+    *ticks  = filetime_ticks(&ft) + (ULONGLONG)(t.nanosecond / 1000000u) * TIMESTAMP_TICKS_PER_MS;
+    *offset = local_offset_at(*ticks);
+    char check[32];
+    return timestamp_format_rclone(*ticks, check, sizeof(check)) != 0; /* 1970 to 9999 in UTC too */
+}
+
+/* The instant as a label (TIMESTAMP_LABEL_* `style`) into `out`; "" when it cannot be written */
+static void format_label(ULONGLONG ticks, int offset, int style, WCHAR* out, size_t cap) {
+    char ascii[AS_OF_LABEL_CHARS];
+    size_t n = timestamp_format_label(ticks, offset, style, ascii, sizeof(ascii));
+    if (n == 0 || n >= cap) n = 0;
+    for (size_t i = 0; i < n; ++i) out[i] = (WCHAR)ascii[i];
+    if (cap > 0) out[n] = L'\0';
+}
+
+/* The instant for --s3-version-at (timestamp_format_rclone); FALSE when it cannot be written */
+static BOOL format_version_at(ULONGLONG ticks, WCHAR* out, size_t cap) {
+    char ascii[RCLONE_VERSION_AT_CHARS];
+    size_t n = timestamp_format_rclone(ticks, ascii, sizeof(ascii));
+    if (n == 0 || n >= cap) return FALSE;
+    for (size_t i = 0; i <= n; ++i) out[i] = (WCHAR)ascii[i];
+    return TRUE;
+}
+
+/* Splits "<remote> [<label>]" in out->remote; FALSE for a label that is no time (no such folder) */
+static BOOL split_as_of(WfxParsedPath* out) {
+    wcscpy_s(out->remote_folder, _countof(out->remote_folder), out->remote);
+    size_t len = wcslen(out->remote);
+    if (len == 0 || out->remote[len - 1] != L']') return TRUE;
+    WCHAR* open = wcsrchr(out->remote, L'[');
+    if (!open || open == out->remote || open[-1] != L' ') return FALSE;
+    if (!parse_label(open + 1, (size_t)(out->remote + len - 1 - (open + 1)), TRUE, &out->as_of_ticks,
+                     &out->as_of_offset) ||
+        !format_version_at(out->as_of_ticks, out->version_at, _countof(out->version_at))) {
+        return FALSE;
+    }
+    open[-1] = L'\0';
+    return TRUE;
+}
+
+/*
+ * Whether `item` (`item_len` characters) names a version of the file `file` in the folder of its
+ * versions: "latest <file>" (*ticks 0) or "<version label> <file>" (*ticks its time, UTC)
+ */
+static BOOL version_item(const WCHAR* item, size_t item_len, const WCHAR* file, size_t file_len, ULONGLONG* ticks) {
+    *ticks             = 0;
+    size_t latest_len  = wcslen(VERSION_LATEST);
+    if (item_len == latest_len + 1 + file_len && wcsncmp(item, VERSION_LATEST, latest_len) == 0 &&
+        item[latest_len] == L' ' && wcsncmp(item + latest_len + 1, file, file_len) == 0) {
+        return TRUE;
+    }
+    int offset = 0;
+    return item_len == VERSION_LABEL_LEN + 1 + file_len && item[VERSION_LABEL_LEN] == L' ' &&
+           wcsncmp(item + VERSION_LABEL_LEN + 1, file, file_len) == 0 && item[VERSION_LABEL_LEN - 6] == L' ' &&
+           parse_label(item, VERSION_LABEL_LEN, TRUE, ticks, &offset) && *ticks != 0;
+}
+
+/*
+ * A heap copy of the path `path` without trailing separators and cut before its last component,
+ * which *last points to (in the same block, after the terminator); NULL without memory or a
+ * component. Free the returned block only.
+ */
+static WCHAR* split_last(const WCHAR* path, const WCHAR** last) {
+    size_t len = wcslen(path);
+    while (len > 0 && path[len - 1] == L'\\') len--;
+    size_t start = len;
+    while (start > 0 && path[start - 1] != L'\\') start--;
+    if (start == 0 || start == len) return NULL;
+    WCHAR* copy = (WCHAR*)malloc((len + 1) * sizeof(WCHAR));
+    if (!copy) return NULL;
+    wmemcpy(copy, path, len);
+    copy[len]       = L'\0';
+    copy[start - 1] = L'\0';
+    *last           = copy + start;
+    return copy;
+}
+
+/*
+ * A name in the folder of a file's versions, "<file>\<version label> <file>" or "...\latest <file>"
+ * (FsGetFileW, show_as_of): what it may be, before the listing or rclone tells
+ */
+typedef struct {
+    BOOL candidate;     /* The name is that of a version of the folder's name */
+    ULONGLONG ticks;    /* The version's time (UTC); 0: the latest */
+    WCHAR* file_path;   /* Heap: the TC path of the file itself (`path` without its last component) */
+    WCHAR* parent_path; /* Heap: the folder holding the file */
+    const WCHAR* name;  /* The last component: points into file_path's block */
+    BOOL listed;        /* The name is in the cached listing of file_path */
+    BOOL in_versions;   /* ...which is the folder of the file's versions */
+    WIN32_FIND_DATAW item; /* The listed entry, when `listed` */
+} VersionName;
+
+static void version_name_free(VersionName* v) {
+    free(v->file_path);
+    free(v->parent_path);
+    memset(v, 0, sizeof(*v));
+}
+
+/* Fills `v` for the Total Commander path `path` of an entry below a remote */
+static void version_name_of(const WCHAR* path, const WCHAR* config_path, VersionName* v) {
+    memset(v, 0, sizeof(*v));
+    const WCHAR* file = NULL;
+    v->file_path      = split_last(path, &v->name);
+    if (!v->file_path) return;
+    v->parent_path = split_last(v->file_path, &file);
+    if (!v->parent_path) return;
+    v->candidate = version_item(v->name, wcslen(v->name), file, wcslen(file), &v->ticks);
+    v->listed    = listing_cache_find(v->file_path, config_path, v->name, &v->item, &v->in_versions);
+}
 
 /* Copies the next component of *p (skipping separators) into out; FALSE when there is none or it is too long */
 static BOOL next_component(const WCHAR** p, WCHAR* out, size_t cap) {
@@ -883,7 +1060,7 @@ static BOOL parse_wfx_path(const WCHAR* path, WfxParsedPath* out) {
         out->level = WFX_PATH_CONFIG;
         return TRUE;
     }
-    if (!next_component(&p, out->remote, MAX_PATH)) return FALSE;
+    if (!next_component(&p, out->remote, MAX_PATH) || !split_as_of(out)) return FALSE;
     out->subpath = p; /* L"" or the separator before the next component */
     out->level   = WFX_PATH_REMOTE;
     return TRUE;
@@ -1070,8 +1247,12 @@ static BOOL password_proven(RcloneResult res) {
            res == RCLONE_ERR_JSON_PARSE || res == RCLONE_ERR_TOO_MANY;
 }
 
-/* The [Config: <alias>] settings for a run on `remote` (NULL: the configuration itself) */
-static void options_for_remote(const RcloneConfigEntry* entry, const WCHAR* remote, RcloneOptions* out) {
+/*
+ * The [Config: <alias>] settings for a run on `remote` (NULL: the configuration itself), as of
+ * `version_at` (NULL or "": now)
+ */
+static void options_for_remote(const RcloneConfigEntry* entry, const WCHAR* remote, const WCHAR* version_at,
+                               RcloneOptions* out) {
     memset(out, 0, sizeof(*out));
     out->server_modtime       = config_remote_matches(entry->server_modtime, remote);
     out->no_modtime           = config_remote_matches(entry->no_modtime, remote);
@@ -1082,11 +1263,12 @@ static void options_for_remote(const RcloneConfigEntry* entry, const WCHAR* remo
     out->drive_shared_with_me = entry->drive_shared_with_me;
     out->drive_trashed_only   = entry->drive_trashed_only;
     wcscpy_s(out->drive_export_formats, _countof(out->drive_export_formats), entry->drive_export_formats);
+    if (version_at) wcsncpy_s(out->version_at, _countof(out->version_at), version_at, _TRUNCATE);
 }
 
 /*
- * Runs `op` on `remote` (NULL: the configuration itself) with the configuration's password and, when
- * ServerModTime names the remote, --use-server-modtime:
+ * Runs `op` on `remote` (NULL: the configuration itself) with the configuration's password and
+ * the settings of options_for_remote():
  * - PasswordCommand: given to rclone, which runs it (RCLONE_PASSWORD_COMMAND); never prompted for;
  * - otherwise the password cached for the configuration, if any; without one rclone first runs with
  *   none, as most configurations are not encrypted, and only when it answers that it needs one is
@@ -1096,13 +1278,13 @@ static void options_for_remote(const RcloneConfigEntry* entry, const WCHAR* remo
  * RCLONE_ERR_CANCELLED when the user cancels the prompt or enters nothing.
  */
 static RcloneResult run_with_password(const PluginConfig* cfg, const RcloneConfigEntry* entry, const WCHAR* remote,
-                                      const RcloneExecOptions* exec, ConfigOperation op, void* ctx, WCHAR* err_msg,
-                                      size_t err_cap) {
+                                      const WCHAR* version_at, const RcloneExecOptions* exec, ConfigOperation op,
+                                      void* ctx, WCHAR* err_msg, size_t err_cap) {
     WCHAR password[SESSION_MAX_PASSWORD]; /* Local copy, wiped before returning */
     WCHAR wrong_hint[PASSWORD_HINT_CHARS] = {0};
     ULONGLONG generation = 0;
     RcloneOptions options;
-    options_for_remote(entry, remote, &options);
+    options_for_remote(entry, remote, version_at, &options);
     RcloneAccess access  = {entry->path, NULL, NULL, &options};
     ConfigCall call      = {cfg, entry, &access, exec, err_msg, err_cap};
     RcloneResult res;
@@ -1160,12 +1342,605 @@ static RcloneResult run_with_password(const PluginConfig* cfg, const RcloneConfi
 }
 
 /* ------------------------------------------------------------------------------------------ */
+/* A remote as of an earlier time (rclone --s3-version-at, --b2-version-at)                    */
+/* ------------------------------------------------------------------------------------------ */
+
+/*
+ * The types of remotes (listremotes --json) looked up for VersionAt's default, per configuration
+ * file and remote, so that entering a remote as of a time does not run rclone once more each time.
+ * Dropped with the listings.
+ */
+#define TYPE_CACHE_SLOTS 16
+
+static SRWLOCK g_TypeLock = SRWLOCK_INIT;
+static struct {
+    WCHAR* key; /* "<configuration file>\n<remote>" */
+    WCHAR type[RCLONE_WORD_CHARS];
+} g_TypeCache[TYPE_CACHE_SLOTS];
+static unsigned g_TypeNext;
+
+static WCHAR* type_key(const WCHAR* config_path, const WCHAR* remote) {
+    size_t chars = wcslen(config_path) + wcslen(remote) + 2;
+    WCHAR* key   = (WCHAR*)malloc(chars * sizeof(WCHAR));
+    if (key) _snwprintf_s(key, chars, _TRUNCATE, L"%ls\n%ls", config_path, remote);
+    return key;
+}
+
+static BOOL type_cache_get(const WCHAR* config_path, const WCHAR* remote, WCHAR* type) {
+    WCHAR* key = type_key(config_path, remote);
+    BOOL found = FALSE;
+    if (!key) return FALSE;
+    AcquireSRWLockShared(&g_TypeLock);
+    for (unsigned i = 0; i < TYPE_CACHE_SLOTS && !found; ++i) {
+        if (g_TypeCache[i].key && wcscmp(g_TypeCache[i].key, key) == 0) {
+            wcscpy_s(type, RCLONE_WORD_CHARS, g_TypeCache[i].type);
+            found = TRUE;
+        }
+    }
+    ReleaseSRWLockShared(&g_TypeLock);
+    free(key);
+    return found;
+}
+
+static void type_cache_put(const WCHAR* config_path, const WCHAR* remote, const WCHAR* type) {
+    WCHAR* key = type_key(config_path, remote);
+    if (!key) return;
+    AcquireSRWLockExclusive(&g_TypeLock);
+    unsigned slot = g_TypeNext++ % TYPE_CACHE_SLOTS;
+    free(g_TypeCache[slot].key);
+    g_TypeCache[slot].key = key;
+    wcscpy_s(g_TypeCache[slot].type, RCLONE_WORD_CHARS, type);
+    ReleaseSRWLockExclusive(&g_TypeLock);
+}
+
+static void type_cache_clear(void) {
+    AcquireSRWLockExclusive(&g_TypeLock);
+    for (unsigned i = 0; i < TYPE_CACHE_SLOTS; ++i) {
+        free(g_TypeCache[i].key);
+        g_TypeCache[i].key = NULL;
+    }
+    ReleaseSRWLockExclusive(&g_TypeLock);
+}
+
+/* TRUE for the remote types rclone shows as of a time by itself */
+static BOOL type_keeps_versions(const WCHAR* type) {
+    return wcscmp(type, L"s3") == 0 || wcscmp(type, L"b2") == 0;
+}
+
+/* What as_of_probe_operation() finds out about a remote, under run_with_password() */
+typedef struct {
+    const WCHAR* remote;
+    const WCHAR* bucket; /* The first component below the remote; NULL: no versioning to read */
+    BOOL details;        /* The dialog's note: the type also when VersionAt names the remote */
+    const WCHAR* stat_subpath; /* Non-NULL: whether this is a folder (lsjson --stat) is wanted too */
+    BOOL stat_done, is_dir;
+    BOOL need_type;
+    WCHAR type[RCLONE_WORD_CHARS];
+    BOOL versioning_read;
+    RcloneResult versioning; /* rclone_bucket_versioning(), once read */
+    WCHAR status[RCLONE_WORD_CHARS];
+    WCHAR versioning_err[256];
+} AsOfProbe;
+
+static RcloneResult as_of_probe_operation(const ConfigCall* call, void* ctx_ptr) {
+    AsOfProbe* pr = (AsOfProbe*)ctx_ptr;
+    if (pr->need_type) {
+        RcloneResult res = rclone_remote_type(call->cfg->rclone_path, call->access, call->exec, pr->remote, pr->type,
+                                              call->err, call->err_cap);
+        if (res != RCLONE_OK) return res;
+        type_cache_put(call->entry->path, pr->remote, pr->type);
+        pr->need_type = FALSE;
+    }
+    if (pr->stat_subpath && !pr->stat_done) {
+        WIN32_FIND_DATAW item = {0};
+        WCHAR unused[256];
+        RcloneResult res = rclone_stat(call->cfg->rclone_path, call->access, pr->remote, pr->stat_subpath, call->exec,
+                                       &item, unused, _countof(unused));
+        if (res == RCLONE_ERR_PASSWORD_NEEDED || res == RCLONE_ERR_WRONG_PASSWORD || res == RCLONE_ERR_CANCELLED) {
+            return res;
+        }
+        pr->is_dir    = res == RCLONE_OK && (item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        pr->stat_done = TRUE;
+    }
+    if (pr->bucket && !pr->versioning_read && wcscmp(pr->type, L"s3") == 0) {
+        pr->versioning = rclone_bucket_versioning(call->cfg->rclone_path, call->access, call->exec, pr->remote,
+                                                  pr->bucket, pr->status, pr->versioning_err,
+                                                  _countof(pr->versioning_err));
+        /* Not being able to read it is only a note in the dialog; a password problem is the run's */
+        if (pr->versioning == RCLONE_ERR_PASSWORD_NEEDED || pr->versioning == RCLONE_ERR_WRONG_PASSWORD ||
+            pr->versioning == RCLONE_ERR_CANCELLED) {
+            return pr->versioning;
+        }
+        pr->versioning_read = TRUE;
+    }
+    return RCLONE_OK;
+}
+
+/*
+ * Whether `remote` may be shown as of a time: [Config: <alias>] VersionAt names it, or without
+ * VersionAt its type is s3 or b2 (from the cache or listremotes; `probe` gets the type). A failure
+ * to read the type is returned; *offered tells the answer.
+ */
+static RcloneResult as_of_offered(const PluginConfig* cfg, const RcloneConfigEntry* entry, const WCHAR* remote,
+                                  const WCHAR* version_at, const RcloneExecOptions* exec, AsOfProbe* probe,
+                                  BOOL* offered, WCHAR* err, size_t err_cap) {
+    *offered = FALSE;
+    err[0]   = L'\0';
+    if (!entry->version_at_auto) {
+        *offered = config_remote_matches(entry->version_at, remote);
+        if (!*offered || !probe->details) return RCLONE_OK;
+    }
+    probe->remote    = remote;
+    probe->need_type = !type_cache_get(entry->path, remote, probe->type);
+    if (probe->need_type || probe->bucket || probe->stat_subpath) {
+        RcloneResult res =
+            run_with_password(cfg, entry, remote, version_at, exec, as_of_probe_operation, probe, err, err_cap);
+        if (res != RCLONE_OK) return res;
+    }
+    if (entry->version_at_auto) *offered = type_keeps_versions(probe->type);
+    return RCLONE_OK;
+}
+
+/*
+ * Whether the versions of files on `remote` are listed (the folder "<file>\"): it is offered as of
+ * a time, and of type s3 or b2 - through crypt, rclone could not decrypt the names it gives
+ * versions. *offered tells; a failure to read the type is returned.
+ */
+static RcloneResult versions_offered(const PluginConfig* cfg, const RcloneConfigEntry* entry, const WCHAR* remote,
+                                     const RcloneExecOptions* exec, BOOL* offered, WCHAR* err, size_t err_cap) {
+    AsOfProbe probe;
+    memset(&probe, 0, sizeof(probe));
+    probe.details    = TRUE; /* The type also when VersionAt names the remote */
+    BOOL as_of       = FALSE;
+    RcloneResult res = as_of_offered(cfg, entry, remote, NULL, exec, &probe, &as_of, err, err_cap);
+    *offered         = res == RCLONE_OK && as_of && type_keeps_versions(probe.type);
+    return res;
+}
+
+/* Why `remote` is not offered as of a time, for the user */
+static void as_of_refusal(const RcloneConfigEntry* entry, const WCHAR* remote, const WCHAR* type, WCHAR* out,
+                          size_t cap);
+
+/*
+ * For a path as of a time (typed, or kept in the history after VersionAt changed): RCLONE_OK when
+ * the remote is offered so, else RCLONE_ERR_PATH_NOT_FOUND after telling the user why
+ */
+static RcloneResult check_as_of(const PluginConfig* cfg, const RcloneConfigEntry* entry, const WfxParsedPath* where,
+                                const RcloneExecOptions* exec, WCHAR* err, size_t err_cap) {
+    if (where->version_at[0] == L'\0') return RCLONE_OK;
+    AsOfProbe probe;
+    memset(&probe, 0, sizeof(probe));
+    BOOL offered     = FALSE;
+    RcloneResult res = as_of_offered(cfg, entry, where->remote, NULL, exec, &probe, &offered, err, err_cap);
+    if (res != RCLONE_OK || offered) return res;
+    as_of_refusal(entry, where->remote, probe.type, err, err_cap);
+    report_plugin_error(entry->alias, err);
+    return RCLONE_ERR_PATH_NOT_FOUND;
+}
+
+static void as_of_refusal(const RcloneConfigEntry* entry, const WCHAR* remote, const WCHAR* type, WCHAR* out,
+                          size_t cap) {
+    if (!entry->version_at_auto) {
+        _snwprintf_s(out, cap, _TRUNCATE,
+                     L"Remote '%ls' is not shown as of an earlier time: VersionAt in [Config: %ls] does not name it.",
+                     remote, entry->alias);
+    } else {
+        _snwprintf_s(out, cap, _TRUNCATE,
+                     L"rclone shows earlier versions only of S3 and B2 remotes; '%ls' is of type '%ls'. For a remote "
+                     L"that stores on them (crypt, alias...), name it in VersionAt in [Config: %ls].",
+                     remote, type[0] != L'\0' ? type : L"unknown", entry->alias);
+    }
+}
+
+/*
+ * Going to the folder chosen in the dialog. Total Commander ignores FS_EXEC_SYMLINK from
+ * "properties", but changes a panel's folder on WM_COPYDATA with dwData "CD" ('C' + 256 * 'D'),
+ * the interface tools and scripts drive it with (described by its author on the Total Commander
+ * forum, not in the plugin SDK): "<path>\r<other path>\0<flags>\0", either path may be empty, a
+ * path in UTF-8 after a byte-order mark, flag S: the first path is for the source (active) panel.
+ * Taken over from TCResticBrowser, which goes to the folder of a file's versions the same way.
+ *
+ * When FsExecuteFileW runs on the thread of Total Commander's window, the message is sent from a
+ * timer once that thread is back in its message loop, so that Total Commander has finished Alt+Enter
+ * first; one going to a folder at a time is enough for one user.
+ */
+#define TC_COPYDATA_CD ('C' + 256 * 'D')
+
+/* "\\\<root name>\<alias>\<remote> [<label>]<path of up to 1023 units>\" and its NUL */
+#define AS_OF_FOLDER_CHARS (3 * MAX_PATH + 1024 + 32)
+
+static struct {
+    HWND total_cmd;
+    UINT_PTR timer;
+    char data[AS_OF_FOLDER_CHARS * 3 + 16];
+    DWORD len;
+} g_GoTo;
+
+/*
+ * Kills a pending timer (DllMain, on unloading). A thread timer can only be killed by its own
+ * thread, the one of Total Commander's window, which is also the one unloading plugins.
+ */
+static void cancel_go_to(void) {
+    if (g_GoTo.timer && KillTimer(NULL, g_GoTo.timer)) g_GoTo.timer = 0;
+}
+
+static void send_go_to(void) {
+    COPYDATASTRUCT cds = {TC_COPYDATA_CD, g_GoTo.len, g_GoTo.data};
+    DWORD_PTR unused   = 0;
+    if (!SendMessageTimeoutW(g_GoTo.total_cmd, WM_COPYDATA, 0, (LPARAM)&cds, SMTO_ABORTIFHUNG, 5000, &unused)) {
+        log_write(L"Total Commander was not asked to go to the folder (error %lu)", GetLastError());
+    }
+}
+
+static VOID CALLBACK go_to_timer(HWND hwnd, UINT msg, UINT_PTR id, DWORD time) {
+    (void)hwnd;
+    (void)msg;
+    (void)time;
+    KillTimer(NULL, id);
+    if (id == g_GoTo.timer) {
+        g_GoTo.timer = 0;
+        send_go_to();
+    }
+}
+
+/* Asks Total Commander (`total_cmd`) to show `folder` in its active panel; FALSE when it cannot be asked */
+static BOOL go_to_folder(HWND total_cmd, const WCHAR* folder) {
+    static const char bom[] = "\xEF\xBB\xBF";
+    for (const WCHAR* p = folder; *p != L'\0'; ++p) { /* "\r" ends the path in "CD": a remote name must not */
+        if (*p < 0x20) return FALSE;
+    }
+    int bytes = WideCharToMultiByte(CP_UTF8, 0, folder, -1, g_GoTo.data + 3, (int)sizeof(g_GoTo.data) - 3 - 4, NULL,
+                                    NULL);
+    if (!total_cmd || bytes <= 1) return FALSE;
+    memcpy(g_GoTo.data, bom, 3);
+    char* end = g_GoTo.data + 3 + bytes - 1; /* At the path's NUL */
+    memcpy(end, "\r\0S", 4);                 /* No other path; then the flags and their NUL */
+    g_GoTo.len       = (DWORD)(end + 4 - g_GoTo.data);
+    g_GoTo.total_cmd = total_cmd;
+    if (g_GoTo.timer) KillTimer(NULL, g_GoTo.timer);
+    g_GoTo.timer = 0;
+    if (GetWindowThreadProcessId(total_cmd, NULL) == GetCurrentThreadId()) {
+        g_GoTo.timer = SetTimer(NULL, 0, USER_TIMER_MINIMUM, go_to_timer);
+        if (g_GoTo.timer) return TRUE;
+    }
+    send_go_to();
+    return TRUE;
+}
+
+static BOOL copy_to_clipboard(HWND owner, const WCHAR* text) {
+    size_t bytes = (wcslen(text) + 1) * sizeof(WCHAR);
+    HGLOBAL mem  = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    void* data   = mem ? GlobalLock(mem) : NULL;
+    if (!data) {
+        if (mem) GlobalFree(mem);
+        return FALSE;
+    }
+    memcpy(data, text, bytes);
+    GlobalUnlock(mem);
+    if (!OpenClipboard(owner)) {
+        GlobalFree(mem);
+        return FALSE;
+    }
+    BOOL ok = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, mem) != NULL; /* Then owned by the system */
+    CloseClipboard();
+    if (!ok) GlobalFree(mem);
+    return ok;
+}
+
+/* What show_as_of_dialog() returns after "File versions" copied the path (no Total Commander window) */
+#define AS_OF_VERSIONS_COPIED 2001
+
+typedef struct {
+    WCHAR title[MAX_PATH + 16];
+    WCHAR what[MAX_PATH * 2 + 64];
+    WCHAR note[640];
+    WCHAR initial[AS_OF_LABEL_CHARS];
+    WCHAR prefix[3 * MAX_PATH + 8]; /* "\\\<root>\<alias>\<remote>" */
+    WCHAR rest[1024];               /* The folder below the remote: "" or "\a\b" */
+    WCHAR folder[AS_OF_FOLDER_CHARS]; /* What the dialog shows; "" while the time is not one */
+    WCHAR versions[AS_OF_FOLDER_CHARS]; /* The folder of the file's versions; "": none offered */
+    HWND total_cmd;                   /* Total Commander's main window, NULL when unknown: no "Go to folder" */
+} AsOfDialog;
+
+/* The folder for the time typed in the dialog; an invalid time empties it and disables the buttons */
+static void as_of_update(HWND dlg, AsOfDialog* d) {
+    WCHAR text[64] = {0};
+    GetDlgItemTextW(dlg, IDC_AS_OF_TIME, text, _countof(text));
+    size_t len       = wcslen(text);
+    BOOL blank       = wcsspn(text, L" ") == len;
+    ULONGLONG ticks  = 0;
+    int offset       = 0;
+    BOOL ok          = blank || parse_label(text, len, FALSE, &ticks, &offset);
+    if (blank) {
+        _snwprintf_s(d->folder, _countof(d->folder), _TRUNCATE, L"%ls%ls\\", d->prefix, d->rest);
+    } else if (ok) {
+        WCHAR label[AS_OF_LABEL_CHARS];
+        format_label(ticks, offset, TIMESTAMP_LABEL_FOLDER, label, _countof(label));
+        ok = label[0] != L'\0';
+        _snwprintf_s(d->folder, _countof(d->folder), _TRUNCATE, L"%ls [%ls]%ls\\", d->prefix, label, d->rest);
+    }
+    if (!ok) d->folder[0] = L'\0';
+    SetDlgItemTextW(dlg, IDC_AS_OF_PATH,
+                    ok ? d->folder
+                       : L"Not a date and time: write it as 2026-12-01, 2026-12-01 14:30, 2026-12-01 14:30:05.250 "
+                         L"or with a zone: 2026-12-01 14:30 +01:00 (also Z).");
+    EnableWindow(GetDlgItem(dlg, IDC_AS_OF_GO), ok && d->total_cmd != NULL);
+    EnableWindow(GetDlgItem(dlg, IDC_AS_OF_COPY), ok);
+}
+
+/*
+ * IDD_AS_OF: the time typed (it has the focus, selected) names the folder below; "Go to folder"
+ * (the default, also Enter) closes and has Total Commander go there, "Copy to clipboard" copies
+ * the path and closes, Close (also Esc) closes. Without Total Commander's window "Go to folder" is
+ * disabled and "Copy to clipboard" the default. "File versions" (a file of a remote that lists
+ * versions only) goes to the folder of the file's versions, or copies its path without the window.
+ */
+static INT_PTR CALLBACK as_of_proc(HWND dlg, UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (msg == WM_INITDIALOG) {
+        AsOfDialog* d = (AsOfDialog*)lparam;
+        SetWindowLongPtrW(dlg, DWLP_USER, lparam);
+        SetWindowTextW(dlg, d->title);
+        SetDlgItemTextW(dlg, IDC_AS_OF_WHAT, d->what);
+        SetDlgItemTextW(dlg, IDC_AS_OF_NOTE, d->note);
+        SetDlgItemTextW(dlg, IDC_AS_OF_TIME, d->initial); /* EN_CHANGE: as_of_update() */
+        as_of_update(dlg, d);
+        EnableWindow(GetDlgItem(dlg, IDC_AS_OF_VERSIONS), d->versions[0] != L'\0');
+        if (!d->total_cmd) {
+            SendDlgItemMessageW(dlg, IDC_AS_OF_GO, BM_SETSTYLE, BS_PUSHBUTTON, TRUE);
+            SendMessageW(dlg, DM_SETDEFID, IDC_AS_OF_COPY, 0);
+        }
+        HWND time = GetDlgItem(dlg, IDC_AS_OF_TIME);
+        SetFocus(time);
+        SendMessageW(time, EM_SETSEL, 0, -1);
+        return FALSE; /* Focus set here */
+    }
+    AsOfDialog* d = (AsOfDialog*)GetWindowLongPtrW(dlg, DWLP_USER);
+    if (msg == WM_COMMAND && d) {
+        WORD id = LOWORD(wparam);
+        if (id == IDC_AS_OF_TIME && HIWORD(wparam) == EN_CHANGE) {
+            as_of_update(dlg, d);
+            return TRUE;
+        }
+        if (id == IDCANCEL) {
+            EndDialog(dlg, id);
+            return TRUE;
+        }
+        if (id == IDC_AS_OF_VERSIONS) {
+            if (d->versions[0] == L'\0') return TRUE;
+            if (d->total_cmd) {
+                EndDialog(dlg, id);
+            } else if (copy_to_clipboard(dlg, d->versions)) {
+                EndDialog(dlg, AS_OF_VERSIONS_COPIED);
+            } else {
+                log_write(L"The clipboard could not be set");
+                MessageBeep(MB_ICONWARNING);
+            }
+            return TRUE;
+        }
+        if ((id == IDOK || id == IDC_AS_OF_GO || id == IDC_AS_OF_COPY) && d->folder[0] == L'\0') {
+            MessageBeep(MB_ICONWARNING); /* Enter while the time is not one */
+            return TRUE;
+        }
+        if (id == IDOK) id = d->total_cmd ? IDC_AS_OF_GO : IDC_AS_OF_COPY;
+        if (id == IDC_AS_OF_GO && d->total_cmd) {
+            EndDialog(dlg, id);
+            return TRUE;
+        }
+        if (id == IDC_AS_OF_COPY) {
+            if (copy_to_clipboard(dlg, d->folder)) {
+                EndDialog(dlg, id);
+            } else {
+                log_write(L"The clipboard could not be set");
+                MessageBeep(MB_ICONWARNING);
+            }
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+typedef HANDLE(WINAPI* PFN_SetThreadDpiAwarenessContext)(HANDLE); /* DPI_AWARENESS_CONTEXT, Windows 10 1607+ */
+
+/*
+ * Shows IDD_AS_OF per-monitor DPI aware (v2) where Windows offers it (10 1703 and later), so that
+ * it is not drawn for the primary monitor and stretched, blurred, on another; the thread's own
+ * awareness is restored after (as TCResticBrowser's dialog)
+ */
+static INT_PTR show_as_of_dialog(HWND owner, AsOfDialog* dialog) {
+    HMODULE user = GetModuleHandleW(L"user32.dll");
+    PFN_SetThreadDpiAwarenessContext set_dpi =
+        user ? (PFN_SetThreadDpiAwarenessContext)(void*)GetProcAddress(user, "SetThreadDpiAwarenessContext") : NULL;
+    HANDLE previous = set_dpi ? set_dpi((HANDLE)(INT_PTR)-4) : NULL; /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */
+    INT_PTR shown = DialogBoxParamW(g_Module, MAKEINTRESOURCEW(IDD_AS_OF), owner, as_of_proc, (LPARAM)dialog);
+    DWORD error   = GetLastError();
+    if (previous) set_dpi(previous);
+    SetLastError(error);
+    return shown;
+}
+
+/* What the dialog says about the remote keeping earlier versions */
+static void as_of_note(const AsOfProbe* pr, const WCHAR* bucket, WCHAR* out, size_t cap) {
+    if (wcscmp(pr->type, L"s3") == 0 && bucket) {
+        if (!pr->versioning_read || pr->versioning != RCLONE_OK) {
+            _snwprintf_s(out, cap, _TRUNCATE, L"Whether bucket '%ls' keeps earlier versions could not be read%ls%ls",
+                         bucket, pr->versioning_err[0] != L'\0' ? L": " : L".", pr->versioning_err);
+        } else if (_wcsicmp(pr->status, L"Enabled") == 0) {
+            _snwprintf_s(out, cap, _TRUNCATE, L"Bucket '%ls' keeps earlier versions (versioning enabled).", bucket);
+        } else if (_wcsicmp(pr->status, L"Suspended") == 0) {
+            _snwprintf_s(out, cap, _TRUNCATE,
+                         L"Bucket '%ls' kept earlier versions until its versioning was suspended: changes since then "
+                         L"replaced them.", bucket);
+        } else {
+            _snwprintf_s(out, cap, _TRUNCATE,
+                         L"Bucket '%ls' keeps no earlier versions (versioning %ls): it would show as it is now, "
+                         L"less what was added since.", bucket, pr->status);
+        }
+    } else if (wcscmp(pr->type, L"s3") == 0) {
+        wcsncpy_s(out, cap, L"Applies to every bucket of the remote; Alt+Enter in a bucket tells whether it keeps "
+                            L"earlier versions.", _TRUNCATE);
+    } else if (wcscmp(pr->type, L"b2") == 0) {
+        wcsncpy_s(out, cap, L"B2 keeps earlier versions as long as the bucket's lifecycle rules say.", _TRUNCATE);
+    } else {
+        _snwprintf_s(out, cap, _TRUNCATE,
+                     L"Remote of type '%ls': it shows earlier versions only where it stores on S3 or B2 with versioning; "
+                     L"the plugin cannot check that.", pr->type[0] != L'\0' ? pr->type : L"unknown");
+    }
+}
+
+/*
+ * Alt+Enter on a folder or file inside a remote ("properties"): the dialog choosing the time to
+ * show the remote as of, then the folder "<remote> [<time>]" with the same path (a file's folder
+ * for a file), or the remote as it is now. On a file of a remote that lists versions, also the
+ * folder of its versions; on a version there, the file's folder as of the version's time. Returns
+ * an FS_EXEC_* code.
+ */
+static int show_as_of(HWND main_win, const WCHAR* remote_name, const WfxParsedPath* where) {
+    PluginConfig cfg;
+    load_config(&cfg);
+    const RcloneConfigEntry* entry = config_find(&cfg, where->alias);
+    ConfigCheck check = entry ? check_config(&cfg, entry, remote_name) : CONFIG_CANCELLED;
+    if (check != CONFIG_USABLE) {
+        config_free(&cfg);
+        return check == CONFIG_UNUSABLE ? FS_EXEC_ERROR : FS_EXEC_OK;
+    }
+    AsOfDialog* d = (AsOfDialog*)calloc(1, sizeof(AsOfDialog));
+    AsOfProbe* pr = (AsOfProbe*)calloc(1, sizeof(AsOfProbe));
+    if (!d || !pr) {
+        free(d);
+        free(pr);
+        config_free(&cfg);
+        return FS_EXEC_ERROR;
+    }
+
+    /*
+     * The folder: the path itself, or a file's folder (for a version, the folder of its file).
+     * Whether it is a folder comes from the listing Total Commander just showed, else from rclone
+     * (as_of_probe_operation). The bucket is the first component either way: what an S3 remote
+     * holds at its root are buckets.
+     */
+    const WCHAR* sub = where->subpath;
+    while (*sub == L'\\') sub++;
+    if (wcslen(sub) + 2 > _countof(d->rest)) { /* "\\" + the path + NUL; never the remote's root instead */
+        log_write(L"Properties of %ls refused: the path is too long", remote_name);
+        free(d);
+        free(pr);
+        config_free(&cfg);
+        return FS_EXEC_ERROR;
+    }
+    size_t rest_len = wcslen(sub);
+    while (rest_len > 0 && sub[rest_len - 1] == L'\\') rest_len--;
+    size_t path_len = rest_len; /* The whole path below the remote */
+    VersionName version;
+    version_name_of(remote_name, entry->path, &version);
+    BOOL is_version = rest_len > 0 && version.candidate && (!version.listed || version.in_versions);
+    BOOL folder     = rest_len == 0;
+    BOOL known      = folder || is_version;
+    if (!known && version.listed) {
+        known  = TRUE;
+        folder = (version.item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    }
+    if (is_version) { /* Up from the version and from its file */
+        for (int up = 0; up < 2; ++up) {
+            while (rest_len > 0 && sub[rest_len - 1] != L'\\') rest_len--;
+            while (rest_len > 0 && sub[rest_len - 1] == L'\\') rest_len--;
+        }
+    }
+    WCHAR bucket[MAX_PATH] = {0};
+    size_t bucket_len      = wcscspn(sub, L"\\");
+    if (rest_len > 0 && bucket_len < MAX_PATH) wmemcpy(bucket, sub, bucket_len);
+
+    RcloneExecOptions exec;
+    memset(&exec, 0, sizeof(exec));
+    WfxCancelContext cancel_ctx = {remote_name, entry->alias};
+    exec.timeout_ms             = WFX_RCLONE_TIMEOUT_MS;
+    exec.cancel_proc            = wfx_cancel_callback;
+    exec.cancel_ctx             = &cancel_ctx;
+    pr->bucket                  = bucket[0] != L'\0' ? bucket : NULL;
+    pr->details                 = TRUE;
+    pr->stat_subpath            = known ? NULL : where->subpath;
+    BOOL offered                = FALSE;
+    WCHAR err_msg[512];
+    RcloneResult res = as_of_offered(&cfg, entry, where->remote, where->version_at, &exec, pr, &offered, err_msg,
+                                     _countof(err_msg));
+    if (!known && pr->stat_done) folder = pr->is_dir;
+    BOOL is_file = !folder && !is_version;
+    if (is_file) {
+        while (rest_len > 0 && sub[rest_len - 1] != L'\\') rest_len--; /* A file, or not known: its folder */
+        while (rest_len > 0 && sub[rest_len - 1] == L'\\') rest_len--;
+    }
+    if (rest_len + 2 > _countof(d->rest)) rest_len = 0; /* Refused above */
+    if (rest_len > 0) {
+        d->rest[0] = L'\\';
+        wmemcpy(d->rest + 1, sub, rest_len);
+        d->rest[rest_len + 1] = L'\0';
+    }
+    int rc = FS_EXEC_OK;
+    if (res != RCLONE_OK) {
+        log_write(L"Properties of %ls: %ls", remote_name, err_msg);
+        if (res != RCLONE_ERR_CANCELLED) handle_rclone_failure(res, entry->alias, err_msg);
+        rc = res == RCLONE_ERR_CANCELLED ? FS_EXEC_OK : FS_EXEC_ERROR;
+    } else if (!offered) {
+        WCHAR why[512], unused[4] = {0};
+        as_of_refusal(entry, where->remote, pr->type, why, _countof(why));
+        log_write(L"Properties of %ls: %ls", remote_name, why);
+        if (g_RequestProc) g_RequestProc(g_PluginNr, RT_MsgOK, cfg.root_name, why, unused, _countof(unused));
+    } else {
+        _snwprintf_s(d->title, _countof(d->title), _TRUNCATE, L"%ls as of", where->remote);
+        _snwprintf_s(d->what, _countof(d->what), _TRUNCATE,
+                     is_version && version.ticks != 0 ? L"Show %ls:%.*ls as it was when this version was stored, or at:"
+                                                      : L"Show %ls:%.*ls as it was at:",
+                     where->remote, (int)rest_len, sub);
+        as_of_note(pr, pr->bucket, d->note, _countof(d->note));
+        ULONGLONG ticks = 0;
+        int offset      = 0;
+        if (is_version && version.ticks != 0) {
+            ticks  = version.ticks;
+            offset = local_offset_at(ticks);
+        } else if (where->version_at[0] != L'\0') {
+            ticks  = where->as_of_ticks;
+            offset = where->as_of_offset;
+        } else {
+            FILETIME now;
+            GetSystemTimeAsFileTime(&now);
+            ticks  = filetime_ticks(&now);
+            ticks -= ticks % 10000000ULL; /* Proposed to the second */
+            offset = local_offset_at(ticks);
+        }
+        format_label(ticks, offset, TIMESTAMP_LABEL_TYPED, d->initial, _countof(d->initial));
+        _snwprintf_s(d->prefix, _countof(d->prefix), _TRUNCATE, L"\\\\\\%ls\\%ls\\%ls", cfg.root_name, entry->alias,
+                     where->remote);
+        if (is_file && type_keeps_versions(pr->type)) {
+            _snwprintf_s(d->versions, _countof(d->versions), _TRUNCATE, L"\\\\\\%ls\\%ls\\%ls\\%.*ls\\", cfg.root_name,
+                         entry->alias, where->remote_folder, (int)path_len, sub);
+        }
+        d->total_cmd  = main_win ? GetAncestor(main_win, GA_ROOT) : NULL;
+        INT_PTR shown = show_as_of_dialog(main_win, d);
+        if (shown == IDC_AS_OF_GO || shown == IDC_AS_OF_VERSIONS) {
+            const WCHAR* target = shown == IDC_AS_OF_GO ? d->folder : d->versions;
+            BOOL asked          = go_to_folder(d->total_cmd, target);
+            log_write(L"Properties of %ls: %ls %ls", remote_name, asked ? L"going to" : L"could not go to", target);
+        } else if (shown == IDC_AS_OF_COPY || shown == AS_OF_VERSIONS_COPIED) {
+            log_write(L"Properties of %ls: %ls copied to the clipboard", remote_name,
+                      shown == IDC_AS_OF_COPY ? d->folder : d->versions);
+        } else if (shown <= 0) {
+            log_write(L"Properties of %ls: the dialog could not be shown (error %lu)", remote_name, GetLastError());
+        }
+    }
+    version_name_free(&version);
+    free(d);
+    free(pr);
+    config_free(&cfg);
+    return rc;
+}
+
+/* ------------------------------------------------------------------------------------------ */
 /* Plugin entry points                                                                        */
 /* ------------------------------------------------------------------------------------------ */
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         /* No DisableThreadLibraryCalls: Microsoft advises against it with the static CRT (/MT) */
+        g_Module = (HMODULE)hinstDLL;
         config_set_plugin_dir_from_module((HMODULE)hinstDLL);
 #if defined(_DEBUG) && !defined(__SANITIZE_ADDRESS__)
         /*
@@ -1181,7 +1956,9 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
 #endif
     } else if (fdwReason == DLL_PROCESS_DETACH) {
+        if (lpvReserved == NULL) cancel_go_to(); /* Unloaded, not the process ending: no timer into freed code */
         release_password_session(lpvReserved != NULL);
+        type_cache_clear();
     }
     return TRUE;
 }
@@ -1334,6 +2111,7 @@ typedef struct {
     const WfxParsedPath* where;
     WIN32_FIND_DATAW* items;
     size_t count;
+    BOOL names_file; /* The path turned out to name a file (then RCLONE_ERR_PATH_NOT_FOUND) */
 } ListContext;
 
 /*
@@ -1375,7 +2153,8 @@ static RcloneResult list_operation(const ConfigCall* call, void* ctx_ptr) {
         res = rclone_stat(call->cfg->rclone_path, call->access, ctx->where->remote, ctx->where->subpath, call->exec,
                           &self, call->err, call->err_cap);
         if (res == RCLONE_OK && (self.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-            res = RCLONE_ERR_PATH_NOT_FOUND;
+            res             = RCLONE_ERR_PATH_NOT_FOUND;
+            ctx->names_file = TRUE;
         }
         if (res != RCLONE_OK) {
             free(ctx->items);
@@ -1387,6 +2166,82 @@ static RcloneResult list_operation(const ConfigCall* call, void* ctx_ptr) {
     conn_log(FALSE, call->entry->alias, L"%ls:%ls listed by rclone in %.1f s (%u entries)", ctx->where->remote,
              ctx->where->subpath, (double)(GetTickCount64() - started) / 1000.0, (unsigned)ctx->count);
     return RCLONE_OK;
+}
+
+/* What versions_operation() lists: the versions of the file `where->subpath` names */
+typedef struct {
+    const WfxParsedPath* where;
+    WIN32_FIND_DATAW* items;
+    size_t count;
+} VersionsContext;
+
+static RcloneResult versions_operation(const ConfigCall* call, void* ctx_ptr) {
+    VersionsContext* ctx = (VersionsContext*)ctx_ptr;
+    const WCHAR* file    = NULL;
+    WCHAR* folder        = split_last(ctx->where->subpath, &file);
+    if (!folder) return RCLONE_ERR_PATH_NOT_FOUND;
+    ULONGLONG started   = GetTickCount64();
+    RcloneVersion* list = NULL;
+    size_t count        = 0;
+    RcloneResult res = rclone_list_versions(call->cfg->rclone_path, call->access, ctx->where->remote, folder, file,
+                                            call->exec, &list, &count, call->err, call->err_cap);
+    if (res == RCLONE_OK && count > 0) {
+        ctx->items = (WIN32_FIND_DATAW*)calloc(count, sizeof(WIN32_FIND_DATAW));
+        if (!ctx->items) res = RCLONE_ERR_OUT_OF_MEMORY;
+    }
+    for (size_t i = 0; res == RCLONE_OK && i < count; ++i) {
+        WCHAR label[AS_OF_LABEL_CHARS];
+        if (list[i].ticks != 0) {
+            format_label(list[i].ticks, local_offset_at(list[i].ticks), TIMESTAMP_LABEL_FOLDER | TIMESTAMP_LABEL_MS,
+                         label, _countof(label));
+        } else {
+            wcscpy_s(label, _countof(label), VERSION_LATEST);
+        }
+        WIN32_FIND_DATAW* item = &ctx->items[ctx->count];
+        *item                  = list[i].find;
+        if (label[0] == L'\0' ||
+            _snwprintf_s(item->cFileName, _countof(item->cFileName), _TRUNCATE, L"%ls %ls", label, file) < 0) {
+            log_write(L"A version of %ls:%ls is left out: its name would be too long", ctx->where->remote,
+                      ctx->where->subpath);
+            continue;
+        }
+        ctx->count++;
+    }
+    free(list);
+    free(folder);
+    if (res != RCLONE_OK) {
+        free(ctx->items);
+        ctx->items = NULL;
+        ctx->count = 0;
+        return res;
+    }
+    conn_log(FALSE, call->entry->alias, L"%ls:%ls: %u versions listed by rclone in %.1f s", ctx->where->remote,
+             ctx->where->subpath, (unsigned)ctx->count, (double)(GetTickCount64() - started) / 1000.0);
+    return RCLONE_OK;
+}
+
+/*
+ * The folder of the versions of the file `where` names, if its remote lists them
+ * (versions_offered); else RCLONE_ERR_PATH_NOT_FOUND, as before there were such folders
+ */
+static RcloneResult list_versions_folder(const PluginConfig* cfg, const RcloneConfigEntry* entry,
+                                         const WfxParsedPath* where, const RcloneExecOptions* exec,
+                                         WIN32_FIND_DATAW** items, size_t* count, WCHAR* err, size_t err_cap) {
+    *items           = NULL;
+    *count           = 0;
+    BOOL offered     = FALSE;
+    RcloneResult res = versions_offered(cfg, entry, where->remote, exec, &offered, err, err_cap);
+    if (res != RCLONE_OK) return res;
+    if (!offered) {
+        _snwprintf_s(err, err_cap, _TRUNCATE, L"%ls:%ls is a file; versions are listed only on S3 and B2 remotes "
+                     L"offered as of a time (VersionAt)", where->remote, where->subpath);
+        return RCLONE_ERR_PATH_NOT_FOUND;
+    }
+    VersionsContext ctx = {where, NULL, 0};
+    res = run_with_password(cfg, entry, where->remote, NULL, exec, versions_operation, &ctx, err, err_cap);
+    *items = ctx.items;
+    *count = ctx.count;
+    return res;
 }
 
 HANDLE __stdcall FsFindFirst(char* Path, WIN32_FIND_DATAA* FindData) {
@@ -1427,6 +2282,22 @@ HANDLE __stdcall FsFindFirstW(WCHAR* Path, WIN32_FIND_DATAW* FindData) {
         return INVALID_HANDLE_VALUE;
     }
 
+    WfxCancelContext cancel_ctx = {Path, entry->alias};
+    RcloneExecOptions exec;
+    memset(&exec, 0, sizeof(exec));
+    exec.timeout_ms  = WFX_RCLONE_TIMEOUT_MS;
+    exec.cancel_proc = wfx_cancel_callback;
+    exec.cancel_ctx  = &cancel_ctx;
+    WCHAR err_msg[512];
+    RcloneResult res = check_as_of(&cfg, entry, &where, &exec, err_msg, _countof(err_msg));
+    if (res != RCLONE_OK) {
+        log_write(L"List %ls refused: %ls", Path, err_msg);
+        if (res != RCLONE_ERR_PATH_NOT_FOUND) handle_rclone_failure(res, entry->alias, err_msg);
+        config_free(&cfg);
+        SetLastError(res == RCLONE_ERR_CANCELLED ? ERROR_CANCELLED : ERROR_PATH_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
+
     if (where.level == WFX_PATH_REMOTE && !refresh) {
         WIN32_FIND_DATAW* cached = NULL;
         size_t cached_count      = 0;
@@ -1440,18 +2311,34 @@ HANDLE __stdcall FsFindFirstW(WCHAR* Path, WIN32_FIND_DATAW* FindData) {
         }
     }
 
+    /*
+     * A file's path, "<file>\" as Total Commander is asked to go there, is the folder of its
+     * versions. That it is a file comes from the listing of its folder Total Commander showed, else
+     * from rclone listing the path (list_operation).
+     */
+    BOOL names_file = FALSE;
+    if (where.level == WFX_PATH_REMOTE && last_component(where.subpath)) {
+        const WCHAR* file     = NULL;
+        WCHAR* parent         = split_last(Path, &file);
+        WIN32_FIND_DATAW item = {0};
+        BOOL in_versions      = FALSE;
+        names_file = parent && listing_cache_find(parent, entry->path, file, &item, &in_versions) && !in_versions &&
+                     (item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+        free(parent);
+    }
+
     log_write(L"List %ls%ls", Path, refresh ? L" (listed again: refresh)" : L"");
-    ULONGLONG generation        = listing_cache_generation();
-    WfxCancelContext cancel_ctx = {Path, entry->alias};
-    RcloneExecOptions exec;
-    memset(&exec, 0, sizeof(exec));
-    exec.timeout_ms  = WFX_RCLONE_TIMEOUT_MS;
-    exec.cancel_proc = wfx_cancel_callback;
-    exec.cancel_ctx  = &cancel_ctx;
-    ListContext ctx  = {&where, NULL, 0};
-    WCHAR err_msg[512];
-    RcloneResult res = run_with_password(&cfg, entry, where.level == WFX_PATH_REMOTE ? where.remote : NULL, &exec,
-                                         list_operation, &ctx, err_msg, _countof(err_msg));
+    ULONGLONG generation = listing_cache_generation();
+    ListContext ctx      = {&where, NULL, 0, FALSE};
+    res                  = RCLONE_OK;
+    if (!names_file) {
+        res = run_with_password(&cfg, entry, where.level == WFX_PATH_REMOTE ? where.remote : NULL, where.version_at,
+                                &exec, list_operation, &ctx, err_msg, _countof(err_msg));
+        names_file = res == RCLONE_ERR_PATH_NOT_FOUND && ctx.names_file;
+    }
+    if (names_file) {
+        res = list_versions_folder(&cfg, entry, &where, &exec, &ctx.items, &ctx.count, err_msg, _countof(err_msg));
+    }
     if (res != RCLONE_OK) {
         log_write(L"List %ls failed: %ls", Path, err_msg);
         if (res != RCLONE_ERR_CANCELLED && res != RCLONE_ERR_PATH_NOT_FOUND) conn_log(FALSE, entry->alias, L"%ls", err_msg);
@@ -1459,7 +2346,7 @@ HANDLE __stdcall FsFindFirstW(WCHAR* Path, WIN32_FIND_DATAW* FindData) {
         config_free(&cfg);
         return INVALID_HANDLE_VALUE;
     }
-    if (where.level == WFX_PATH_REMOTE) listing_cache_put(Path, entry->path, ctx.items, ctx.count, generation);
+    if (where.level == WFX_PATH_REMOTE) listing_cache_put(Path, entry->path, ctx.items, ctx.count, generation, names_file);
     config_free(&cfg);
     return wrap_find_items(ctx.items, ctx.count, FindData);
 }
@@ -1510,7 +2397,6 @@ static int show_config_properties(const WCHAR* alias) {
 }
 
 int __stdcall FsExecuteFileW(HWND MainWin, WCHAR* RemoteName, WCHAR* Verb) {
-    (void)MainWin;
     if (!RemoteName || !Verb) return FS_EXEC_ERROR;
     WfxParsedPath where;
     BOOL parsed    = parse_wfx_path(RemoteName, &where);
@@ -1537,6 +2423,9 @@ int __stdcall FsExecuteFileW(HWND MainWin, WCHAR* RemoteName, WCHAR* Verb) {
         return FS_EXEC_SYMLINK;
     }
     if (_wcsicmp(Verb, L"properties") == 0) {
+        if (parsed && where.level == WFX_PATH_REMOTE && !is_forget_entry_name(where.alias)) {
+            return show_as_of(MainWin, RemoteName, &where);
+        }
         return parsed && where.level == WFX_PATH_CONFIG && !is_forget ? show_config_properties(where.alias) : FS_EXEC_OK;
     }
     /*
@@ -1620,37 +2509,63 @@ typedef struct {
     const WCHAR* local_name;
     BOOL overwrite;
     WfxCopyProgressContext* progress;
+    const VersionName* version; /* What the name may be */
+    const WCHAR* file_subpath;  /* For a version: the file's path below the remote */
 } GetFileContext;
 
 /*
  * Copies the file: only once it is known to be one, from the listing Total Commander just showed
  * (listing_cache_find) or else from `rclone lsjson --stat`, as `rclone cat` of a folder would write
- * all its files into the local one
+ * all its files into the local one.
+ *
+ * A version from the folder of a file's versions is the file itself as of the version's time
+ * (--s3-version-at, the end of its millisecond; the latest: as it is now). It is one when listed
+ * in that folder lately, else when its name is a version's and the folder is a file (lsjson --stat
+ * as the path stands); the remote lists versions (FsGetFileW checked).
  */
 static RcloneResult get_file_operation(const ConfigCall* call, void* ctx_ptr) {
-    GetFileContext* ctx = (GetFileContext*)ctx_ptr;
-    WIN32_FIND_DATAW item = {0}; /* Filled by one of two calls: MSVC's C4701 cannot tell */
-    BOOL known = FALSE;
-    const WCHAR* sep = wcsrchr(ctx->remote_name, L'\\');
-    if (sep && sep[1] != L'\0') {
-        size_t len = (size_t)(sep - ctx->remote_name);
-        WCHAR folder[CONFIG_MAX_PATH + MAX_PATH];
-        if (len < _countof(folder)) {
-            wmemcpy(folder, ctx->remote_name, len);
-            folder[len] = L'\0';
-            known       = listing_cache_find(folder, call->entry->path, sep + 1, &item);
+    GetFileContext* ctx     = (GetFileContext*)ctx_ptr;
+    const VersionName* v    = ctx->version;
+    WIN32_FIND_DATAW item   = {0}; /* Filled by one of two calls: MSVC's C4701 cannot tell */
+    BOOL known              = FALSE;
+    BOOL is_version         = v->candidate && v->listed && v->in_versions;
+    const WCHAR* subpath    = ctx->where->subpath;
+    RcloneAccess access     = *call->access;
+    RcloneOptions options   = *call->access->options;
+    if (v->candidate && !v->listed) {
+        WIN32_FIND_DATAW file = {0};
+        RcloneResult res = rclone_stat(call->cfg->rclone_path, call->access, ctx->where->remote, ctx->file_subpath,
+                                       call->exec, &file, call->err, call->err_cap);
+        if (res == RCLONE_ERR_PASSWORD_NEEDED || res == RCLONE_ERR_WRONG_PASSWORD || res == RCLONE_ERR_CANCELLED) {
+            return res;
         }
+        is_version = res == RCLONE_OK && (file.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+        call->err[0] = L'\0';
+    }
+    if (is_version) {
+        options.version_at[0] = L'\0';
+        if (v->ticks != 0 && !format_version_at(v->ticks, options.version_at, _countof(options.version_at))) {
+            return RCLONE_ERR_INVALID_ARG;
+        }
+        access.options = &options;
+        subpath        = ctx->file_subpath;
+        if (v->listed) {
+            item  = v->item;
+            known = TRUE;
+        }
+    } else if (v->listed && !v->in_versions) { /* Listed in its folder as an ordinary entry */
+        item  = v->item;
+        known = TRUE;
     }
     if (!known) {
-        RcloneResult res = rclone_stat(call->cfg->rclone_path, call->access, ctx->where->remote, ctx->where->subpath,
-                                       call->exec, &item, call->err, call->err_cap);
+        RcloneResult res = rclone_stat(call->cfg->rclone_path, &access, ctx->where->remote, subpath, call->exec, &item,
+                                       call->err, call->err_cap);
         if (res != RCLONE_OK) return res;
     }
     if ((item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return RCLONE_ERR_NOT_A_FILE;
     ctx->progress->total_size = ((ULONGLONG)item.nFileSizeHigh << 32) | item.nFileSizeLow;
-    RcloneResult res = rclone_copy_file(call->cfg->rclone_path, call->access, ctx->where->remote, ctx->where->subpath,
-                                        ctx->local_name, ctx->overwrite, ctx->progress->total_size != 0,
-                                        &item.ftLastWriteTime, WFX_RCLONE_TIMEOUT_MS,
+    RcloneResult res = rclone_copy_file(call->cfg->rclone_path, &access, ctx->where->remote, subpath, ctx->local_name,
+                                        ctx->overwrite, ctx->progress->total_size != 0, &item.ftLastWriteTime, WFX_RCLONE_TIMEOUT_MS,
                                         wfx_copy_progress_callback, ctx->progress, call->err, call->err_cap);
     return res;
 }
@@ -1717,10 +2632,27 @@ int __stdcall FsGetFileW(WCHAR* RemoteName, WCHAR* LocalName, int CopyFlags, Rem
     exec.timeout_ms  = WFX_RCLONE_TIMEOUT_MS;
     exec.cancel_proc = wfx_cancel_callback;
     exec.cancel_ctx  = &cancel_ctx;
-    GetFileContext ctx = {&where, RemoteName, LocalName, (CopyFlags & FS_COPYFLAGS_OVERWRITE) != 0, &prog_ctx};
+    VersionName version;
+    version_name_of(RemoteName, entry->path, &version);
+    WCHAR* file_subpath = NULL; /* For a version: the file's path below the remote */
+    const WCHAR* name   = NULL;
+    if (version.candidate) file_subpath = split_last(where.subpath, &name);
+    if (!file_subpath) version.candidate = FALSE;
+    GetFileContext ctx = {&where, RemoteName, LocalName, (CopyFlags & FS_COPYFLAGS_OVERWRITE) != 0, &prog_ctx,
+                          &version, file_subpath};
     WCHAR err_msg[512];
-    RcloneResult res =
-        run_with_password(&cfg, entry, where.remote, &exec, get_file_operation, &ctx, err_msg, _countof(err_msg));
+    RcloneResult res = check_as_of(&cfg, entry, &where, &exec, err_msg, _countof(err_msg));
+    if (res == RCLONE_OK && version.candidate && !version.listed) {
+        BOOL offered = FALSE; /* A version's name copies a version only where versions are listed */
+        res = versions_offered(&cfg, entry, where.remote, &exec, &offered, err_msg, _countof(err_msg));
+        version.candidate = offered;
+    }
+    if (res == RCLONE_OK) {
+        res = run_with_password(&cfg, entry, where.remote, where.version_at, &exec, get_file_operation, &ctx, err_msg,
+                                _countof(err_msg));
+    }
+    free(file_subpath);
+    version_name_free(&version);
 
     int ret = FS_FILE_READERROR;
     switch (res) {

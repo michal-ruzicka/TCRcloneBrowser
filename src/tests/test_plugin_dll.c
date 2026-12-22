@@ -322,7 +322,7 @@ static void test_export_surface(void) {
     }
 
     /* Imports: the system DLLs README names (and, built with MinGW, its universal CRT) */
-    static const char* const allowed[] = {"KERNEL32.dll", "CRYPT32.dll"};
+    static const char* const allowed[] = {"KERNEL32.dll", "USER32.dll", "CRYPT32.dll"};
     const IMAGE_IMPORT_DESCRIPTOR* imports =
         (const IMAGE_IMPORT_DESCRIPTOR*)image_directory(m, IMAGE_DIRECTORY_ENTRY_IMPORT, &dir_size);
     EXPECT_TRUE(imports != NULL, "The DLL has an import table");
@@ -462,6 +462,156 @@ static int execute(const Plugin* p, WCHAR* remote, const WCHAR* verb) {
     WCHAR v[64];
     wcscpy_s(v, _countof(v), verb);
     return p->execute_w(NULL, remote, v);
+}
+
+/*
+ * The plugin's own dialog choosing the time to show a remote as of (IDD_AS_OF in resource.h):
+ * found by its caption; the time typed into it (when given), then its path, note, default button,
+ * focus and "Go to folder" state read, then a button pressed. Taken over from TCResticBrowser's test.
+ */
+typedef struct {
+    const WCHAR* caption;
+    const WCHAR* time; /* NULL: as proposed */
+    WORD button;       /* IDCANCEL ("Close"), 1002 ("Copy to clipboard"), 1003 ("Go to folder") or 1007 ("File
+                          versions") */
+    DWORD wait_ms;
+    BOOL found, go_enabled, versions_enabled;
+    WCHAR initial[64];
+    WCHAR path[MAX_PATH * 2];
+    WCHAR note[640];
+    int default_id, focus_id; /* Control IDs, 0 when unknown */
+} DialogAnswer;
+
+static DWORD WINAPI answer_dialog(LPVOID param) {
+    DialogAnswer* a = (DialogAnswer*)param;
+    for (DWORD waited = 0; waited < a->wait_ms; waited += 10) {
+        HWND dlg = FindWindowW(L"#32770", a->caption);
+        if (dlg && IsWindowVisible(dlg)) { /* Shown once WM_INITDIALOG is done */
+            Sleep(50);
+            GUITHREADINFO gui = {sizeof(gui)};
+            a->focus_id = GetGUIThreadInfo(GetWindowThreadProcessId(dlg, NULL), &gui) && gui.hwndFocus
+                              ? GetDlgCtrlID(gui.hwndFocus) : 0;
+            LRESULT def   = SendMessageW(dlg, DM_GETDEFID, 0, 0);
+            a->default_id = HIWORD(def) == DC_HASDEFID ? LOWORD(def) : 0;
+            GetDlgItemTextW(dlg, 1004, a->initial, _countof(a->initial));
+            if (a->time) SetDlgItemTextW(dlg, 1004, a->time);
+            a->found      = GetDlgItemTextW(dlg, 1001, a->path, _countof(a->path)) > 0;
+            GetDlgItemTextW(dlg, 1006, a->note, _countof(a->note));
+            a->go_enabled = IsWindowEnabled(GetDlgItem(dlg, 1003));
+            a->versions_enabled = IsWindowEnabled(GetDlgItem(dlg, 1007));
+            PostMessageW(dlg, WM_COMMAND, MAKEWPARAM(a->button, BN_CLICKED), 0);
+            return 0;
+        }
+        Sleep(10);
+    }
+    return 0;
+}
+
+/*
+ * A stand-in for Total Commander's main window, on the thread calling the plugin: keeps what a
+ * WM_COPYDATA brought (Total Commander's "CD" request)
+ */
+static struct {
+    ULONG_PTR kind;
+    DWORD len;
+    char data[4096];
+    int count;
+} g_copydata;
+
+static LRESULT CALLBACK fake_total_cmd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (msg == WM_COPYDATA) {
+        const COPYDATASTRUCT* cds = (const COPYDATASTRUCT*)lparam;
+        g_copydata.kind = cds->dwData;
+        g_copydata.len  = cds->cbData < sizeof(g_copydata.data) ? cds->cbData : (DWORD)sizeof(g_copydata.data);
+        memcpy(g_copydata.data, cds->lpData, g_copydata.len);
+        g_copydata.count++;
+        return TRUE;
+    }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+static HWND fake_total_cmd(void) {
+    static HWND window;
+    if (!window) {
+        WNDCLASSW wc     = {0};
+        wc.lpfnWndProc   = fake_total_cmd_proc;
+        wc.hInstance     = GetModuleHandleW(NULL);
+        wc.lpszClassName = L"TCRcloneBrowserTestTotalCmd";
+        RegisterClassW(&wc);
+        window = CreateWindowW(wc.lpszClassName, L"Total Commander stand-in", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100,
+                               NULL, NULL, wc.hInstance, NULL);
+    }
+    return window;
+}
+
+/* Lets the calling thread's message loop run for `ms` milliseconds, as Total Commander's would */
+static void pump_messages(DWORD ms) {
+    ULONGLONG start = GetTickCount64();
+    while (GetTickCount64() - start < ms) {
+        MSG msg;
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        Sleep(5);
+    }
+}
+
+/* Alt+Enter on `remote` from `main_win`, the dialog (if any within a->wait_ms) answered: FS_EXEC_* */
+static int properties_with_dialog(const Plugin* p, HWND main_win, const WCHAR* remote, DialogAnswer* a) {
+    static WCHAR name[MAX_PATH * 2];
+    WCHAR properties[] = L"properties";
+    wcscpy_s(name, _countof(name), remote);
+    a->found = a->go_enabled = a->versions_enabled = FALSE;
+    a->initial[0] = a->path[0] = a->note[0] = L'\0';
+    a->default_id = a->focus_id = 0;
+    if (a->wait_ms == 0) a->wait_ms = 10000;
+    HANDLE t = CreateThread(NULL, 0, answer_dialog, a, 0, NULL);
+    int rc   = p->execute_w(main_win, name, properties);
+    if (t) {
+        WaitForSingleObject(t, INFINITE);
+        CloseHandle(t);
+    }
+    return rc;
+}
+
+/* The clipboard's text into `out` ("" when it holds none); `set` non-NULL: puts that there first */
+static void clipboard_text(const WCHAR* set, WCHAR* out, size_t cap) {
+    out[0] = L'\0';
+    if (!OpenClipboard(NULL)) return;
+    if (set) {
+        size_t bytes = (wcslen(set) + 1) * sizeof(WCHAR);
+        HGLOBAL mem  = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        void* data   = mem ? GlobalLock(mem) : NULL;
+        if (data) {
+            memcpy(data, set, bytes);
+            GlobalUnlock(mem);
+            if (!EmptyClipboard() || !SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
+        } else if (mem) {
+            GlobalFree(mem);
+        }
+    }
+    HANDLE clip       = GetClipboardData(CF_UNICODETEXT);
+    const WCHAR* text = clip ? (const WCHAR*)GlobalLock(clip) : NULL;
+    if (text) {
+        wcsncpy_s(out, cap, text, _TRUNCATE);
+        GlobalUnlock(clip);
+    }
+    CloseClipboard();
+}
+
+/* The path Total Commander was asked to go to (UTF-8 after a BOM, then "\r"), as UTF-16 */
+static BOOL copydata_path(WCHAR* out, size_t cap) {
+    out[0] = L'\0';
+    if (g_copydata.kind != ('C' + 256 * 'D') || g_copydata.len < 8 || memcmp(g_copydata.data, "\xEF\xBB\xBF", 3) != 0) {
+        return FALSE;
+    }
+    const char* end = memchr(g_copydata.data + 3, '\r', g_copydata.len - 3);
+    if (!end || memcmp(end, "\r\0S\0", 4) != 0 || end + 4 != g_copydata.data + g_copydata.len) return FALSE;
+    int n = MultiByteToWideChar(CP_UTF8, 0, g_copydata.data + 3, (int)(end - g_copydata.data - 3), out, (int)cap - 1);
+    if (n <= 0) return FALSE;
+    out[n] = L'\0';
+    return TRUE;
 }
 
 /* Scenario A: TCRcloneBrowser.ini sits next to the DLL (no per-user INI) */
@@ -755,7 +905,7 @@ static BOOL write_fake_ini(const FakeSetup* s, const WCHAR* settings) {
                       L"BadSetting=plain.conf\r\n"
                       L"[Config: PwCmd]\r\nPasswordCommand=pw.cmd\r\nServerModTime=x*, FK\r\n"
                       L"ConnectTimeoutSeconds=7\r\nLowLevelRetries=0\r\n"
-                      L"[Config: Enc]\r\nServerModTime=*\r\nNoModTime=fk\r\n"
+                      L"[Config: Enc]\r\nServerModTime=*\r\nNoModTime=fk\r\nVersionAt=fk\r\n"
                       L"[Config: BadSetting]\r\nPasswordCommand=%%TCRB_E2E_UNSET%%\r\n",
                       g_fake_rclone, settings, s->plugin_log);
 }
@@ -1081,11 +1231,289 @@ static void fake_encrypted(FakeSetup* s) {
     EXPECT_TRUE(count_in_file(s->rclone_log, "w0rd") == 0, "Nor on rclone's command line");
 }
 
+/*
+ * A remote as of an earlier time: "<remote> [YYYY-MM-DD HH.MM.SS]" lists with --s3-version-at and
+ * --b2-version-at (UTC), offered by VersionAt or for remotes of type s3 and b2; Alt+Enter chooses
+ * the time in the plugin's dialog, which reads (and never sets) an S3 bucket's versioning
+ */
+/* " +HHMM" (`sep` 0) or " +HH:MM" (`sep` ':'): the local zone at the local time `local` */
+static void local_zone(const SYSTEMTIME* local, char sep, WCHAR* out, size_t cap) {
+    SYSTEMTIME utc = {0};
+    FILETIME lf = {0, 0}, uf = {0, 0};
+    TzSpecificLocalTimeToSystemTime(NULL, local, &utc);
+    SystemTimeToFileTime(local, &lf);
+    SystemTimeToFileTime(&utc, &uf);
+    LONGLONG minutes = ((LONGLONG)(((ULONGLONG)lf.dwHighDateTime << 32) | lf.dwLowDateTime) -
+                        (LONGLONG)(((ULONGLONG)uf.dwHighDateTime << 32) | uf.dwLowDateTime)) / 600000000LL;
+    LONGLONG a = minutes < 0 ? -minutes : minutes;
+    if (sep) {
+        swprintf_s(out, cap, L" %c%02d:%02d", minutes < 0 ? L'-' : L'+', (int)(a / 60), (int)(a % 60));
+    } else {
+        swprintf_s(out, cap, L" %c%02d%02d", minutes < 0 ? L'-' : L'+', (int)(a / 60), (int)(a % 60));
+    }
+}
+
+/* The label of the UTC time `utc` in local time: "YYYY-MM-DD HH.MM.SS.mmm +HHMM" (`typed`: ':') */
+static void local_label(const SYSTEMTIME* utc, BOOL typed, BOOL ms, WCHAR* out, size_t cap) {
+    SYSTEMTIME local = {0};
+    WCHAR zone[16], fraction[8] = L"";
+    SystemTimeToTzSpecificLocalTime(NULL, utc, &local);
+    local.wMilliseconds = utc->wMilliseconds;
+    local_zone(&local, typed ? ':' : 0, zone, _countof(zone));
+    if (ms) swprintf_s(fraction, _countof(fraction), L".%03u", local.wMilliseconds);
+    swprintf_s(out, cap, typed ? L"%04u-%02u-%02u %02u:%02u:%02u%ls%ls" : L"%04u-%02u-%02u %02u.%02u.%02u%ls%ls",
+               local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute, local.wSecond, fraction, zone);
+}
+
+/*
+ * The folder of a file's versions ("<file>\"), with the fake's folder "vers" of an S3 remote:
+ * rclone's versioned names shown as "<label> <file>", copied as of their time
+ */
+static void fake_versions(FakeSetup* s, HWND total_cmd) {
+    const Plugin* p = &s->p;
+    static WCHAR names[2048], expected[MAX_PATH * 2], got[MAX_PATH * 2], path[MAX_PATH * 2];
+    static DialogAnswer answer;
+    WCHAR root[] = L"\\", newer[64], older[64], typed[64], folder_label[64];
+    DWORD error = 0;
+    SYSTEMTIME newer_utc = {2026, 12, 2, 1, 12, 0, 0, 250}, older_utc = {2026, 7, 3, 1, 9, 0, 0, 0};
+    local_label(&newer_utc, FALSE, TRUE, newer, _countof(newer));
+    local_label(&older_utc, FALSE, TRUE, older, _countof(older));
+    local_label(&newer_utc, TRUE, TRUE, typed, _countof(typed));
+    local_label(&newer_utc, FALSE, TRUE, folder_label, _countof(folder_label));
+    EXPECT_TRUE(s->p.disconnect_w(root) || TRUE, "Remembered types and listings dropped");
+    SetEnvironmentVariableW(L"FAKE_RCLONE_F_TYPE", L"s3");
+    reset_callbacks(1);
+
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\vers", names, _countof(names), NULL) == 2, "A folder of an S3 remote");
+    int runs = count_lines(s->rclone_log);
+    swprintf_s(expected, _countof(expected), L"latest report.docx|%ls report.docx|%ls report.docx|", newer, older);
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\vers\\report.docx\\", names, _countof(names), NULL) == 3 &&
+                    wcscmp(names, expected) == 0,
+                "A file's path with '\\': its versions, named by the time they were stored, to the millisecond");
+    EXPECT_TRUE(count_lines(s->rclone_log) == runs + 2 && count_in_file(s->rclone_log, "|listremotes|") >= 1 &&
+                    count_in_file(s->rclone_log, "|--use-server-modtime|--s3-versions|--b2-versions|lsjson|--no-mimetype|"
+                                                 "--|fk:vers\n") == 1 &&
+                    count_in_file(s->rclone_log, "fk:vers/report.docx") == 0,
+                "...the remote's type, then one lsjson --s3-versions of the folder (the file known from its listing)");
+    WIN32_FIND_DATAW item;
+    swprintf_s(path, _countof(path), L"\\Plain\\fk\\vers\\report.docx\\%ls report.docx", newer);
+    EXPECT_TRUE(find_entry(p, L"\\Plain\\fk\\vers\\report.docx", wcsrchr(path, L'\\') + 1, &item) &&
+                    item.nFileSizeLow == 4,
+                "...with its size");
+    EXPECT_TRUE(get_file(p, path, s->local, FS_COPYFLAGS_OVERWRITE, &item) == FS_FILE_OK &&
+                    file_is(s->local, "2026-12-01T12:00:00.250999999Z"),
+                "A version copied: the file as of the end of the version's millisecond");
+    EXPECT_TRUE(count_in_file(s->rclone_log, "|--s3-version-at|2026-12-01T12:00:00.250999999Z|--b2-version-at|"
+                                             "2026-12-01T12:00:00.250999999Z|cat|--|fk:vers/report.docx\n") == 1,
+                "...rclone cat of the file with --s3-version-at");
+    EXPECT_TRUE(get_file(p, L"\\Plain\\fk\\vers\\report.docx\\latest report.docx", s->local,
+                         FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_OK &&
+                    file_is(s->local, "now"),
+                "The latest version: the file as it is");
+
+    /* Without the listings: rclone tells that the path is a file, and a version's folder is one */
+    EXPECT_TRUE(s->p.disconnect_w(root) || TRUE, "Listings dropped");
+    reset_callbacks(1);
+    EXPECT_TRUE(get_file(p, path, s->local, FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_OK &&
+                    file_is(s->local, "2026-12-01T12:00:00.250999999Z") &&
+                    count_in_file(s->rclone_log, "|lsjson|--stat|--no-mimetype|--|fk:vers/report.docx\n") >= 1,
+                "A version not listed lately: copied once its file is known to be one");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\vers\\other.txt", names, _countof(names), NULL) == 2 &&
+                    wcsncmp(names, folder_label, 10) == 0 && wcsstr(names, L"|latest other.txt|") != NULL,
+                "A file's versions listed without the folder's listing");
+
+    /* Alt+Enter: on a file "File versions", on a version its time */
+    reset_callbacks(1);
+    g_copydata.count = 0;
+    answer.caption   = L"fk as of";
+    answer.time      = NULL;
+    answer.button    = 1007;
+    answer.wait_ms   = 10000;
+    EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk\\vers\\report.docx", &answer) == FS_EXEC_OK &&
+                    answer.found && answer.versions_enabled,
+                "Alt+Enter on a file of an S3 remote: File versions offered");
+    pump_messages(300);
+    EXPECT_TRUE(g_copydata.count == 1 && copydata_path(got, _countof(got)) &&
+                    wcscmp(got, L"\\\\\\TCRcloneBrowser\\Plain\\fk\\vers\\report.docx\\") == 0,
+                "...going to the folder of its versions");
+    answer.button = IDCANCEL;
+    swprintf_s(path, _countof(path), L"\\Plain\\fk [2026-12-01 12.00.00]\\vers\\report.docx");
+    EXPECT_TRUE(properties_with_dialog(p, total_cmd, path, &answer) == FS_EXEC_OK && answer.versions_enabled,
+                "...also from a folder as of a time (a file deleted since)");
+    answer.button = 1007;
+    g_copydata.count = 0;
+    EXPECT_TRUE(properties_with_dialog(p, total_cmd, path, &answer) == FS_EXEC_OK, "File versions there");
+    pump_messages(300);
+    EXPECT_TRUE(g_copydata.count == 1 && copydata_path(got, _countof(got)) &&
+                    wcscmp(got, L"\\\\\\TCRcloneBrowser\\Plain\\fk [2026-12-01 12.00.00]\\vers\\report.docx\\") == 0,
+                "...the folder below the time");
+    answer.button = IDCANCEL;
+    EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk\\vers", &answer) == FS_EXEC_OK && answer.found &&
+                    !answer.versions_enabled,
+                "On a folder: no File versions");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\vers\\report.docx", names, _countof(names), NULL) == 3,
+                "The versions listed");
+    swprintf_s(path, _countof(path), L"\\Plain\\fk\\vers\\report.docx\\%ls report.docx", newer);
+    EXPECT_TRUE(properties_with_dialog(p, total_cmd, path, &answer) == FS_EXEC_OK && answer.found &&
+                    !answer.versions_enabled && wcscmp(answer.initial, typed) == 0,
+                "Alt+Enter on a version: its time proposed, to the millisecond and with the zone");
+    swprintf_s(expected, _countof(expected), L"\\\\\\TCRcloneBrowser\\Plain\\fk [%ls]\\vers\\", folder_label);
+    EXPECT_TRUE(wcscmp(answer.path, expected) == 0, "...the file's folder as of then");
+    EXPECT_TRUE(list_names(p, expected + wcslen(L"\\\\\\TCRcloneBrowser"), names, _countof(names), NULL) == 2 &&
+                    count_in_file(s->rclone_log, "|--s3-version-at|2026-12-01T12:00:00.250999999Z|--b2-version-at|"
+                                                 "2026-12-01T12:00:00.250999999Z|lsjson|--no-mimetype|--|fk:vers\n") == 1,
+                "...which lists with the version's time");
+
+    /* A remote of another type lists no versions; a version's name then is an ordinary path */
+    SetEnvironmentVariableW(L"FAKE_RCLONE_F_TYPE", NULL);
+    EXPECT_TRUE(s->p.disconnect_w(root) || TRUE, "Types dropped");
+    reset_callbacks(1);
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\vers\\report.docx", names, _countof(names), &error) == -1 &&
+                    error == ERROR_PATH_NOT_FOUND,
+                "Type local: a file's path is no folder");
+    int as_of_runs = count_in_file(s->rclone_log, "2026-12-01T12:00:00.250999999Z");
+    swprintf_s(path, _countof(path), L"\\Plain\\fk\\vers\\report.docx\\%ls report.docx", newer);
+    EXPECT_TRUE(get_file(p, path, s->local, FS_COPYFLAGS_OVERWRITE, NULL) != FS_FILE_OK &&
+                    count_in_file(s->rclone_log, "2026-12-01T12:00:00.250999999Z") == as_of_runs,
+                "...and a version's name copies no version");
+    EXPECT_TRUE(count_in_file(s->rclone_log, "VERSIONING SET") == 0 &&
+                    count_in_file(s->rclone_log, "can't use --s3-versions") == 0,
+                "Versioning never set, versions never asked for as of a time");
+}
+
+static void fake_as_of(FakeSetup* s) {
+    const Plugin* p = &s->p;
+    static WCHAR names[2048], expected[MAX_PATH * 2], got[MAX_PATH * 2], clip[MAX_PATH * 2];
+    static DialogAnswer answer;
+    DWORD error = 0;
+    WCHAR root[] = L"\\";
+    reset_callbacks(1);
+
+    /* The time rclone gets: 2026-12-01 12:00:00 local, in UTC */
+    SYSTEMTIME local = {2026, 12, 2, 1, 12, 0, 0, 0}, utc;
+    char rclone_time[128], expected_run[256];
+    WCHAR zone[16], zone_typed[16];
+    EXPECT_TRUE(TzSpecificLocalTimeToSystemTime(NULL, &local, &utc), "Local time in UTC");
+    snprintf(rclone_time, sizeof(rclone_time), "--s3-version-at|%04u-%02u-%02uT%02u:%02u:%02u.000999999Z|--b2-version-at|"
+             "%04u-%02u-%02uT%02u:%02u:%02u.000999999Z|", utc.wYear, utc.wMonth, utc.wDay, utc.wHour, utc.wMinute,
+             utc.wSecond, utc.wYear, utc.wMonth, utc.wDay, utc.wHour, utc.wMinute, utc.wSecond);
+    local_zone(&local, 0, zone, _countof(zone));
+    local_zone(&local, ':', zone_typed, _countof(zone_typed));
+
+    /* Not offered for a remote of type local without VersionAt */
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [2026-12-01 12.00.00]\\dir", names, _countof(names), &error) == -1 &&
+                    error == ERROR_PATH_NOT_FOUND && g_e2e_msg_dialogs == 1 &&
+                    wcsstr(g_e2e_last_msg, L"only of S3 and B2") && wcsstr(g_e2e_last_msg, L"'local'"),
+                "A remote of another type is not listed as of a time, and the user is told why");
+    EXPECT_TRUE(count_in_file(s->rclone_log, "version-at") == 0, "...rclone never got the time");
+    reset_callbacks(1);
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [2026-13-01 12.00.00]\\dir", names, _countof(names), &error) == -1 &&
+                    error == ERROR_PATH_NOT_FOUND && g_e2e_msg_dialogs == 0 &&
+                    list_names(p, L"\\Plain\\f[2026-12-01 12.00.00]", names, _countof(names), &error) == -1 &&
+                    list_names(p, L"\\Plain\\fk [2026-12-01 12:00:00]", names, _countof(names), &error) == -1,
+                "A label that is no time names no folder");
+    answer.caption = L"fk as of";
+    answer.button  = IDCANCEL;
+    answer.time    = NULL;
+    answer.wait_ms = 1500;
+    EXPECT_TRUE(properties_with_dialog(p, NULL, L"\\Plain\\fk\\dir", &answer) == FS_EXEC_OK && !answer.found &&
+                    g_e2e_msg_dialogs == 1 && wcsstr(g_e2e_last_msg, L"only of S3 and B2"),
+                "Alt+Enter on a remote of type local: a message, no dialog");
+
+    /* Type s3: offered without VersionAt; Alt+Enter in a bucket reads its versioning */
+    EXPECT_TRUE(s->p.disconnect_w(root) || TRUE, "Remembered types dropped");
+    SetEnvironmentVariableW(L"FAKE_RCLONE_F_TYPE", L"s3");
+    reset_callbacks(1);
+    HWND total_cmd = fake_total_cmd();
+    EXPECT_TRUE(total_cmd != NULL, "A stand-in for Total Commander's window");
+    g_copydata.count = 0;
+    answer.wait_ms   = 10000;
+    answer.time      = L" 2026-12-01 12:00 ";
+    answer.button    = 1003;
+    EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk\\ver-on", &answer) == FS_EXEC_OK && answer.found &&
+                    g_e2e_msg_dialogs == 0,
+                "Alt+Enter in a bucket of an S3 remote: the dialog");
+    EXPECT_TRUE(wcsstr(answer.note, L"'ver-on' keeps earlier versions") != NULL, "...saying the bucket keeps versions");
+    EXPECT_TRUE(answer.default_id == 1003 && answer.focus_id == 1004 && answer.go_enabled,
+                "...Go to folder the default, the time focused");
+    EXPECT_TRUE(wcslen(answer.initial) == 26 && answer.initial[10] == L' ' && answer.initial[13] == L':' &&
+                    answer.initial[19] == L' ' && answer.initial[23] == L':',
+                "...proposing now as YYYY-MM-DD HH:MM:SS +HH:MM");
+    swprintf_s(expected, _countof(expected), L"\\\\\\TCRcloneBrowser\\Plain\\fk [2026-12-01 12.00.00%ls]\\ver-on\\",
+               zone);
+    EXPECT_WSTR_EQ(answer.path, expected, "...the folder as of the time typed, with the local zone");
+    EXPECT_TRUE(g_copydata.count == 0, "...Total Commander asked only once Alt+Enter returned");
+    pump_messages(300);
+    EXPECT_TRUE(g_copydata.count == 1 && copydata_path(got, _countof(got)) && wcscmp(got, answer.path) == 0,
+                "...then to go there (WM_COPYDATA CD)");
+    EXPECT_TRUE(count_in_file(s->rclone_log, "|backend|versioning|--|fk:ver-on\n") == 1 &&
+                    count_in_file(s->rclone_log, "VERSIONING SET") == 0 && count_in_file(s->rclone_log, "|backend|") == 1,
+                "Versioning read once, exactly `backend versioning -- fk:<bucket>`");
+    reset_callbacks(1);
+    answer.time   = NULL;
+    answer.button = IDCANCEL;
+    EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk\\ver-off\\a.txt", &answer) == FS_EXEC_OK &&
+                    answer.found && wcsstr(answer.note, L"keeps no earlier versions (versioning Unversioned)"),
+                "A bucket without versioning: said so");
+    EXPECT_TRUE(wcsstr(answer.path, L"\\Plain\\fk [") != NULL && wcsstr(answer.path, L"]\\ver-off\\") != NULL &&
+                    wcsstr(answer.path, L"a.txt") == NULL,
+                "...a file's folder");
+    answer.time = L"2026-02-30";
+    EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk\\denied", &answer) == FS_EXEC_OK && answer.found &&
+                    wcsstr(answer.note, L"could not be read: ") && wcsstr(answer.note, L"AccessDenied") &&
+                    wcsstr(answer.path, L"Not a date and time") && !answer.go_enabled,
+                "Versioning that cannot be read is a note; a day that does not exist disables Go to folder");
+    answer.time = L"";
+    EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk [2026-12-01 12.00.00]\\ver-on", &answer) ==
+                        FS_EXEC_OK &&
+                    wcsncmp(answer.initial, L"2026-12-01 12:00:00", 19) == 0 && wcscmp(answer.initial + 19, zone_typed) == 0 &&
+                    wcscmp(answer.path, L"\\\\\\TCRcloneBrowser\\Plain\\fk\\ver-on\\") == 0,
+                "From a folder as of a time: that time proposed; emptied, the remote as it is now");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [2026-12-01 12.00.00]\\dir", names, _countof(names), NULL) == 5,
+                "A folder of an S3 remote as of a time");
+    snprintf(expected_run, sizeof(expected_run), "|%slsjson|--no-mimetype|--|fk:dir\n", rclone_time);
+    EXPECT_TRUE(count_in_file(s->rclone_log, expected_run) == 1, "...listed with --s3-version-at and --b2-version-at");
+    EXPECT_TRUE(get_file(p, L"\\Plain\\fk [2026-12-01 12.00.00]\\dir\\a.txt", s->local, FS_COPYFLAGS_OVERWRITE, NULL) ==
+                    FS_FILE_OK,
+                "...a file copied from it");
+    snprintf(expected_run, sizeof(expected_run), "|%scat|--|fk:dir/a.txt\n", rclone_time);
+    EXPECT_TRUE(count_in_file(s->rclone_log, expected_run) == 1, "...with the time too");
+    SetEnvironmentVariableW(L"FAKE_RCLONE_F_TYPE", NULL);
+    EXPECT_TRUE(s->p.disconnect_w(root) || TRUE, "Remembered types dropped");
+
+    /* VersionAt names a remote of another type (crypt over S3...): offered, the type in the note */
+    reset_callbacks(1);
+    answer.time   = L"2026-12-01T12.00.00";
+    answer.button = 1002;
+    clipboard_text(L"before", clip, _countof(clip));
+    EXPECT_TRUE(properties_with_dialog(p, NULL, L"\\Enc\\fk\\dir", &answer) == FS_EXEC_OK && answer.found &&
+                    wcsstr(answer.note, L"type 'local'") && answer.default_id == 1002 && !answer.go_enabled,
+                "[Config: Enc] VersionAt=fk: the dialog; without Total Commander's window Copy to clipboard");
+    clipboard_text(NULL, clip, _countof(clip));
+    swprintf_s(expected, _countof(expected), L"\\\\\\TCRcloneBrowser\\Enc\\fk [2026-12-01 12.00.00%ls]\\dir\\", zone);
+    EXPECT_TRUE(wcscmp(answer.path, expected) == 0 && wcscmp(clip, expected) == 0, "...puts the folder there");
+    EXPECT_TRUE(list_names(p, L"\\Enc\\fk [2026-12-01 12.00.00]\\dir", names, _countof(names), NULL) == 5,
+                "...and it lists");
+    EXPECT_TRUE(list_names(p, L"\\PwCmd\\fk [2026-12-01 12.00.00]\\dir", names, _countof(names), &error) == -1 &&
+                    error == ERROR_PATH_NOT_FOUND,
+                "Another alias of the same file without VersionAt: not offered for type local");
+    EXPECT_TRUE(count_in_file(s->rclone_log, "VERSIONING SET") == 0, "Versioning was never set");
+
+    /* The same instant written with its zone, with milliseconds */
+    swprintf_s(expected, _countof(expected), L"\\Enc\\fk [2026-12-01 12.00.00.000%ls]\\dir", zone);
+    snprintf(expected_run, sizeof(expected_run), "|%slsjson|--no-modtime|--no-mimetype|--|fk:dir\n", rclone_time);
+    int before = count_in_file(s->rclone_log, expected_run);
+    EXPECT_TRUE(list_names(p, expected, names, _countof(names), NULL) == 5, "A label with milliseconds and the zone");
+    EXPECT_TRUE(count_in_file(s->rclone_log, expected_run) == before + 1, "...is the same time for rclone");
+    fake_versions(s, total_cmd);
+}
+
 static void test_fake_rclone(void) {
     static FakeSetup s;
     EXPECT_TRUE(fake_setup(&s, L"rclone_dll_fake"), "Set up the plugin with the fake rclone");
     fake_browse_and_copy(&s);
     fake_encrypted(&s);
+    fake_as_of(&s); /* Last: its Disconnects add to the connection log the others count */
     fake_teardown(&s);
 }
 
