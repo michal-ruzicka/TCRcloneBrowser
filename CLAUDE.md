@@ -51,7 +51,8 @@ because Total Commander enables an operation as soon as its symbol exists.
 - Encoding: UTF-8 (BOM optional), UTF-16 LE/BE with BOM, ANSI fallback.
 - `[Settings]`: `RclonePath`, `RootName`, `PasswordTimeoutSeconds` (1800),
   `PasswordTimeoutResetOnUse` (no), `ListingCacheSeconds` (300),
-  `ConnectionLog` (yes). `[Logging] LogPath`. `[Configs] <alias>=<file>`.
+  `ConnectionLog` (yes), `CsvSeparator` (the Windows list separator).
+  `[Logging] LogPath`. `[Configs] <alias>=<file>`.
   `[Config: <alias>] PasswordCommand=`, `ServerModTime=` (remote name
   patterns, `*`/`?`, case ignored, `yes` = all: `--use-server-modtime`
   avoids S3's HEAD per object). The maintainer wants it in the plugin, not as
@@ -62,8 +63,8 @@ because Total Commander enables an operation as soon as its symbol exists.
   `DriveSkipShortcuts`, `DriveSharedWithMe`, `DriveTrashedOnly`,
   `DriveExportFormats` (per alias: a second alias on the same file browses
   it differently), `VersionAt` (remotes offered as of a time; default: types
-  s3 and b2, also behind an alias or crypt). Each maps to one option in `RcloneOptions`
-  (`rclone_cli.c` writes it; export formats are re-checked there). Filters
+  s3 and b2, also behind an alias or crypt). Each maps to one option in
+  `RcloneOptions` (`rclone_cli.c` writes it; export formats are re-checked there). Filters
   (`--exclude`, `--max-age`) are left out on purpose: rclone applies them
   after the backend sent the whole folder (only name filters spare S3's
   per-object HEAD, which ServerModTime/NoModTime already do). rclone already
@@ -95,24 +96,25 @@ because Total Commander enables an operation as soon as its symbol exists.
 
 ```
 \                         forget entry (while passwords are cached) + one folder per alias
-\<alias>                  rclone listremotes --json      (only source "file"; valid names)
+                          + <alias>.rclone-config.url (made by the plugin, `config_link_make`)
+\<alias>                  rclone listremotes --json      (only source "file"; valid names) + remotes.csv
 \<alias>\<remote>[\...]   rclone lsjson --no-mimetype -- "<remote>:<path>"
 F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is known, see below)
 ```
 
 - Every run gets `--config "<file>"` (when set), `--ask-password=false` and
   `--use-json-log`, the subcommand, then `--` before the remote path. The
-  allowed subcommands are exactly `version`, `listremotes`, `lsjson`,
-  `lsjson --stat` (also `--metadata`, `--hash`), `cat`, `size --json`,
+  allowed subcommands are exactly `version`, `listremotes`, `lsjson` (also
+  `-R`, `--max-depth 2`, `--include` of one folder), `lsjson --stat` (also `--metadata`, `--hash`), `cat`, `size --json`,
   `about --json`, `config redacted [-- <remote>]`, `backend features -- <remote>:` and
   `backend versioning -- <remote>:[<bucket>]` (`lsjson`
   also with `--s3-versions --b2-versions`, and `--s3-version-deleted` only
   with those, never with a version-at time: rclone would then list a file
   deleted at that time as an empty one); add none that writes or listens.
   The maintainer's rule: a new command only when it provably never changes a
-  remote or its settings (above all never switches versioning off). **`backend versioning` sets versioning when
-  given one more argument** (rclone 1.75.1 `setGetVersioning`: writes with
-  exactly one): its command line is fixed in `rclone_bucket_versioning`,
+  remote or its settings (above all never switches versioning off).
+  **`backend versioning` sets versioning when given one more argument** (rclone
+  1.75.1 `setGetVersioning`: writes with exactly one): its command line is fixed in `rclone_bucket_versioning`,
   `RcloneOptions.version_at` is not passed to it, and `fake_rclone` prints
   `VERSIONING SET` for anything after the target, which the tests check.
   `--s3-version-at` makes rclone refuse writes but not backend commands.
@@ -124,8 +126,8 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   compares `LastModified.After(t)` and a backend may record finer than the
   millisecond rclone's version names carry. The dialog always writes the
   zone (the repeated hour at DST's end); a path whose remote is not
-  offered (`check_as_of`) is refused with the reason. `Alt+Enter` inside a remote opens `IDD_AS_OF` (own dialog:
-  RequestProc offers no buttons of the plugin's choosing), which goes there
+  offered (`check_as_of`) is refused with the reason. `Alt+Enter` inside a
+  remote opens `IDD_AS_OF` (own dialog: RequestProc offers no buttons of the plugin's choosing), which goes there
   with `WM_COPYDATA "CD"` as in TCResticBrowser (Total Commander ignores
   `FS_EXEC_SYMLINK` from "properties"). Remote types come from
   `listremotes --json`, cached per file and remote with the listings; for
@@ -167,16 +169,15 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   (rclone's `-vYYYY-MM-DD-HHMMSS-mmm` before the extension, UTC), named
   `<label with ms and zone> <file>` and `latest <file>`. That the path is a
   file comes from the parent's cached listing, else `list_operation`
-  (`names_file`). Only s3/b2 types offered by VersionAt
-  (`versions_offered`). Copying a
-  version is `cat` of the file with `--s3-version-at` at the version's time;
+  (`names_file`). Only s3/b2 types offered by VersionAt (`versions_offered`).
+  Copying a version is `cat` of the file with `--s3-version-at` at the version's time;
   a version name is trusted only from a cached listing marked `versions`,
   else after `lsjson --stat` shows its folder is a file. rclone refuses
   `--s3-versions` with `--s3-version-at` (`format_options` too). S3 deletion
   markers come as empty versions (`isDeleteMarker` is a pointer to 0), so
   on S3 the folder is listed twice, with and without `--s3-version-deleted`
   (`add_deletion_markers`: empty versions only the second has); named
-  `<label> (deleted) <file>`, never copied. B2 skips hidden files in every
+  `<label> (deleted) <file>`, copied as an empty file. B2 skips hidden files in every
   listing (`itemToDirEntry`): no deletion time there. A path `<file>\` that
   no longer exists falls back to its versions when it has any.
 - **Deleted files**: the remote component `<remote> [deleted]`
@@ -208,8 +209,9 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   thread); the dialog joins it before returning without pumping messages, so
   the worker never calls LogProc itself (`t_BackgroundThread`: `conn_log`
   defers). The dialog opens on every
-  remote; where as-of is not offered the note says why and Close is the
-  default. The `rclone lsl` line at the bottom (`props_command`) is only text
+  remote; where as-of is not offered (also in an S3 bucket that never had
+  versioning, with the versions and deleted files) the note says why and
+  Close is the default. The `rclone lsl` line at the bottom (`props_command`) is only text
   for the user, never run; paths are untrusted there, so `listing_shell_safe`
   must hold for every part (cmd.exe and PowerShell). Whether `--config` is
   needed is worked out in `config_to_name`: `rclone config paths` would create
@@ -238,7 +240,7 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   from `lsjson --stat`. `lsjson` of a file path lists the file itself; a
   listing of exactly one non-folder named like the path's last component is
   checked with `lsjson --stat` and refused (`ERROR_PATH_NOT_FOUND`) when it
-  is a file. The remaining race (a folder replaced by a file between stat and
+  is a file without a folder of its name beside it. The remaining race (a folder replaced by a file between stat and
   cat) only yields wrong content in a local file, which is accepted.
 - **Failure classification** (`rclone_cli.c`), from the JSON log on stderr:
   a critical "Failed to load config file" means PASSWORD_NEEDED ("not allowed
@@ -253,7 +255,8 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   refused (fail closed); ESC cancels the check (`check_config`).
 - Copies go to a temporary `~rc<thread>.tmp` (`CREATE_NEW`) next to the
   target and replace it only on success (`MoveFileEx`); the time comes from
-  the listing. Timeouts are inactivity timeouts. `rclone cat` of an S3/B2
+  the listing. A copy's timeout is one of inactivity, that of every other run
+  counts from its start. `rclone cat` of an S3/B2
   object deleted since the listing exits 0 with no output (the path is
   taken for an empty folder), so a file listed with a size above 0 that
   yields no byte is not found (`expect_data`), never an empty copy.

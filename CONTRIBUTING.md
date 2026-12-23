@@ -36,7 +36,7 @@ agents used on this project; keep it up to date with every change.
   SHA256`). The 64-bit `rclone.exe` serves the x86 tests too.
 
 Nothing else: no Bash, no Python, no .NET. The plugin is pure C11 / Win32,
-linked against the static MSVC runtime, and contains no third-party code.
+linked against the static MSVC runtime, and uses no third-party library.
 
 ## Repo Layout
 
@@ -108,17 +108,17 @@ behaves differently. Its ZIP is accepted only if it matches a `SHA256SUMS`
 signed with rclone's release key, whose fingerprint is pinned in the workflow.
 Another job builds the portable parsers on Linux with clang's AddressSanitizer
 and UndefinedBehaviorSanitizer, runs their tests and fuzzes each for a minute.
-The workflow uploads the resulting ZIP as a downloadable artifact but does **not** publish GitHub
-Releases — that step is done locally after GPG-signing the artifact (see
-*Release process* below).
+The workflow uploads the resulting ZIP as a downloadable artifact but does
+**not** publish GitHub Releases — that step is done locally after GPG-signing
+the artifact (see *Release process* below).
 
 All actions in the workflow are pinned to a full commit SHA. Dependabot is
 configured to open monthly PRs that bump those SHAs when upstream actions
 release new versions — do not update the SHAs by hand. The pinned `rclone`
 version is bumped by hand, with `RCLONE_MIN_VERSION` and only to raise the
-minimum, together with its SHA-256, after verifying the
-release's signed `SHA256SUMS` (the workflow comment names the key). The rclone pins must not be named `RCLONE_*`: rclone reads such
-variables as its options.
+minimum, together with its SHA-256, after verifying the release's signed
+`SHA256SUMS` (the workflow comment names the key). The rclone pins must not be
+named `RCLONE_*`: rclone reads such variables as its options.
 
 ### Tests
 
@@ -128,10 +128,10 @@ are not shipped in the ZIP) and run from the repository root:
 | Program | Scope |
 |---|---|
 | `test_json` | The JSON reader on its own: malformed input, escapes, surrogates, exact 64-bit integers, the nesting limit, pinned JSONTestSuite edge cases |
-| `test_listing` | The parsers of rclone's output (portable C, also builds with gcc/clang and sanitizers): `lsjson` items and the line-by-line stream, `listremotes --json`, file and remote name validation, version names, the details of `lsjson --stat --metadata` and their sanitizing, `size --json` and `about --json` |
+| `test_listing` | The parsers of rclone's output (portable C, also builds with gcc/clang and sanitizers): `lsjson` items and the line-by-line stream, `listremotes --json`, file and remote name validation, version names, the details of `lsjson --stat --metadata` and their sanitizing, `size --json`, `about --json` and `backend features`; the CSV text |
 | `test_config` | `TCRcloneBrowser.ini` lookup and parsing, `[Configs]` and `[Config: <alias>]` (the password command, rclone's command-line splitting, environment variables), `rclone.exe` resolution (never from the current directory), root listing |
 | `test_rclone_cli` | Argument quoting and remote paths, child-process handling with a fake `rclone` stand-in (`fake_rclone.exe`): arguments, the environment (`RCLONE_*` stripped, the password passed), failure classification, timeouts, ESC, the job object, the version check, listings, copies through a temporary file; live tests against `tmp\rclone.exe` |
-| `test_plugin_dll` | Loads the built DLL like Total Commander does: exact export and import tables, icon and version resources, INI lookup, navigation and copying through the WFX API with `fake_rclone.exe` (password prompts, remembering and forgetting, password command, refused settings and rclone versions) and with `tmp\rclone.exe` |
+| `test_plugin_dll` | Loads the built DLL like Total Commander does: exact export and import tables, icon and version resources, INI lookup, navigation and copying through the WFX API with `fake_rclone.exe` (password prompts, versions and deleted files, the properties dialog, the files the plugin makes, remembering and forgetting, password command, refused settings and rclone versions) and with `tmp\rclone.exe` |
 
 Run them manually after a build, from the repository root:
 
@@ -400,18 +400,21 @@ rclone server and never listens on a port.
 ```
 Total Commander process
 └── TCRcloneBrowser.wfx[64]
-    ├── FsFindFirstW / FsFindNextW   \                   -> aliases from TCRcloneBrowser.ini
+    ├── FsFindFirstW / FsFindNextW   \                   -> aliases from TCRcloneBrowser.ini,
+    │                                                       <alias>.rclone-config.url
     │                                \<alias>            -> rclone listremotes --json
     │                                \<alias>\<remote>\… -> rclone lsjson (one level);
     │                                    kept for ListingCacheSeconds: entering a folder again
     │                                    shows it from memory (listed twice in a row = Ctrl+R:
     │                                    read again), copying tells files from folders
     │                                \<alias>\<remote> [<time>]\… -> the same with
-    │                                    --s3-version-at/--b2-version-at; [deleted] and
-    │                                    <file>\ -> lsjson --s3-versions --b2-versions
+    │                                    --s3-version-at/--b2-version-at; [versions],
+    │                                    [deleted] and <file>\ -> lsjson --s3-versions
+    │                                    --b2-versions
     ├── FsGetFileW                   rclone cat, after the listing or rclone lsjson --stat
     │                                said it is a file -> temporary file -> atomic
-    │                                replace of the target (F5, F3, Ctrl+Q)
+    │                                replace of the target (F5, F3, Ctrl+Q); versions.csv,
+    │                                deleted.csv, remotes.csv and the .url made here
     ├── FsExecuteFileW               "properties" (Alt+Enter): dialog IDD_AS_OF with the
     │                                details (lsjson --stat --metadata), Size/Space
     │                                (rclone size/about on a worker thread), the time to
@@ -435,7 +438,7 @@ Total Commander process
 | `config.c` | `TCRcloneBrowser.ini` lookup and parsing, `[Configs]` and `[Config: <alias>]`, `rclone.exe` resolution |
 | `rclone_cli.c` | `CreateProcessW` with an explicit handle list, environment block (`RCLONE_*` stripped) and job object, pipes (streamed line by line), timeouts and cancellation, failure classification, the version check |
 | `csv.c` | The CSV text of `versions.csv`, `deleted.csv` and `remotes.csv` (portable C11, no Win32) |
-| `listing.c` | `rclone lsjson` and `listremotes --json` output, file and remote name validation, version names, the details of `lsjson --stat --metadata` (sanitized), `size --json` and `about --json` (portable C11, no Win32) |
+| `listing.c` | `rclone lsjson` and `listremotes --json` output, file and remote name validation, version names, the details of `lsjson --stat --metadata` (sanitized), `size --json`, `about --json` and `backend features` (portable C11, no Win32) |
 | `timestamp.c` | RFC 3339 timestamps as rclone writes them, the "as of" labels of folders and versions, rclone's `--s3-version-at` time (portable C11, no Win32) |
 | `json.c` | Strict read-only JSON reader (portable C11, no Win32) |
 | `log.c` | Optional diagnostic log (`[Logging] LogPath`) |
@@ -527,15 +530,15 @@ having to trust GitHub's infrastructure. The signing key fingerprint is
 Releases are built and signed locally; no private key ever leaves the
 developer's machine.
 
-1. On a feature branch, set `version=X.Y.Z` (dropping the `-devel` suffix)
-   and `release-date=` in `src\pluginst.inf`, and turn the `[Unreleased]`
+1. On `devel`, where development happens, set `version=X.Y.Z` (dropping the
+   `-devel` suffix) and `release-date=` in `src\pluginst.inf`, and turn the `[Unreleased]`
    heading of `CHANGELOG.md` into `## [X.Y.Z] - YYYY-MM-DD` (Keep a
    Changelog: no `v`, a hyphen-minus) with a link reference
    `[X.Y.Z]: https://github.com/michal-ruzicka/TCRcloneBrowser/releases/tag/vX.Y.Z`
    at the end of the file, in a final
    "Bump plugin version to vX.Y.Z" commit. Development after a release
    continues as `X.Y.Z-devel` of the next version.
-2. Open a PR, get it reviewed, and merge into `main`.
+2. Open a PR from `devel`, get it reviewed, and merge into `main`.
 3. On `main`, tag and push:
    ```
    git fetch && git checkout main && git pull

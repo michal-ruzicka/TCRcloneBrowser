@@ -14,9 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from them with `F5`, `F3` and `Ctrl+Q`, built on the structure, build,
   hardening and password handling of
   [TCResticBrowser](https://github.com/michal-ruzicka/TCResticBrowser).
-- **No rclone server.** Every listing and copy runs its own `rclone lsjson`,
-  `lsjson --stat`, `listremotes --json` or `cat` process; nothing listens on
-  a network port.
+- **No rclone server.** Everything runs its own `rclone` process (`lsjson`,
+  `listremotes`, `cat` and a few more that only read); nothing listens on a
+  network port.
 - **A shortcut to each configuration file**, `<alias>.rclone-config.url`
   beside its folder, to view or open the file from Total Commander.
 - **Several configuration files** under aliases (`[Configs]`), or the one
@@ -51,7 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that have any, each as a folder of its versions.
 - **Deleted files:** the dialog's `Deleted files` goes to
   `<remote> [deleted]\<folder>`, which lists the files deleted from a folder,
-  dated when they were deleted, to copy their last version.
+  dated when they were deleted, to copy their last version. None of this is
+  offered in an S3 bucket that never had versioning.
 - **Lists as CSV files:** `versions.csv` and `deleted.csv` in the folders of
   versions and deleted files, and `remotes.csv` in a configuration's folder,
   with rclone paths and commands; `[Settings] CsvSeparator`.
@@ -59,8 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`lsjson --stat --metadata`, hashes where the remote stores them), the
   size of a folder (`rclone size`) and the space of the remote (`rclone
   about`), the last two on request and stoppable; of a remote its type and
-  provider (S3, WebDAV, OneDrive). It also offers the
-  `rclone lsl` command line listing the same item, to copy into a terminal.
+  provider (S3, WebDAV, OneDrive). It also offers the `rclone lsl` command
+  line listing the same item, to copy into a terminal.
 - **Google Drive settings** per alias: `DriveSkipGdocs`,
   `DriveSkipShortcuts`, `DriveSharedWithMe`, `DriveTrashedOnly`,
   `DriveExportFormats`. The INI only switches a fixed list of options; it
