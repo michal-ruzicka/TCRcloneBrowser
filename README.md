@@ -312,8 +312,9 @@ latest report.docx                             5 120   20.12.2026 10:30
   `NoModTime` leaves the date column empty. On B2 the latest version shows
   its modification time.
 - When the file was deleted (an S3 deletion marker) is listed as
-  `<time> (deleted) <file>`, dated then. It holds no data and is not copied;
-  `Alt+Enter` on it proposes the millisecond before, to see the folder as it
+  `<time> (deleted) <file>`, dated then. It holds no data: copied, it is an
+  empty file of that name and date, so that copying a whole folder does not
+  stop at it. `Alt+Enter` on it proposes the millisecond before, to see the folder as it
   was last. A file deleted and stored again has its `latest` entry after it.
 - A file deleted since has no `latest` entry; reach its versions from
   [the folder's deleted files](#deleted-files), or from a folder as of a

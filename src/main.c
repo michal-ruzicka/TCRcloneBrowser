@@ -3688,16 +3688,29 @@ int __stdcall FsGetFileW(WCHAR* RemoteName, WCHAR* LocalName, int CopyFlags, Rem
         res = versions_offered(&cfg, entry, where.remote, &exec, &offered, NULL, err_msg, _countof(err_msg));
         version.candidate = offered;
     }
-    if (res == RCLONE_OK && version.candidate && version.marker && (!version.listed || version.in_versions)) {
-        log_write(L"Copy %ls refused: a deletion marker", RemoteName);
-        report_plugin_error(entry->alias, L"This is when the file was deleted (a deletion marker): it holds no "
-                                          L"data. Copy the version before it.");
-        free(file_subpath);
-        version_name_free(&version);
-        config_free(&cfg);
-        return FS_FILE_NOTSUPPORTED;
+    if (res == RCLONE_OK && version.candidate && version.marker && !version.listed) {
+        /* Not listed lately: listed now, as a file of such a name must not be taken for a marker */
+        WfxParsedPath file      = where;
+        WIN32_FIND_DATAW* items = NULL;
+        size_t count            = 0;
+        BOOL found              = FALSE;
+        file.subpath            = file_subpath;
+        res = list_versions_folder(&cfg, entry, &file, &exec, &items, &count, err_msg, _countof(err_msg));
+        for (size_t i = 0; i < count && !found; ++i) found = wcscmp(items[i].cFileName, version.name) == 0;
+        free(items);
+        if (res == RCLONE_ERR_PATH_NOT_FOUND) res = RCLONE_OK;
+        version.candidate = found;
     }
-    if (res == RCLONE_OK) {
+    if (res == RCLONE_OK && version.candidate && version.marker && (!version.listed || version.in_versions)) {
+        /*
+         * A deletion marker holds no data: an empty file, its name telling what it is, dated when the
+         * file was deleted. An error would stop the copy of a whole folder at each one.
+         */
+        FILETIME deleted;
+        set_filetime_ticks(&deleted, version.ticks);
+        res = rclone_write_local_file(LocalName, "", 0, (CopyFlags & FS_COPYFLAGS_OVERWRITE) != 0, &deleted);
+        log_write(L"%ls is a deletion marker: written as an empty file", RemoteName);
+    } else if (res == RCLONE_OK) {
         res = run_with_password(&cfg, entry, where.remote, where.version_at, &exec, get_file_operation, &ctx, err_msg,
                                 _countof(err_msg));
     }

@@ -1669,10 +1669,13 @@ static void fake_versions(FakeSetup* s, HWND total_cmd) {
     reset_callbacks(1);
     swprintf_s(path, _countof(path), L"\\Plain\\fk\\vers\\report.docx\\%ls (deleted) report.docx", marker);
     int cats = count_in_file(s->rclone_log, "|cat|");
-    EXPECT_TRUE(get_file(p, path, s->local, FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_NOTSUPPORTED &&
-                    g_e2e_msg_dialogs == 1 && wcsstr(g_e2e_last_msg, L"deletion marker") &&
+    WIN32_FILE_ATTRIBUTE_DATA empty;
+    EXPECT_TRUE(find_entry(p, L"\\Plain\\fk\\vers\\report.docx", wcsrchr(path, L'\\') + 1, &item) &&
+                    get_file(p, path, s->local, FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_OK && g_e2e_msg_dialogs == 0 &&
+                    GetFileAttributesExW(s->local, GetFileExInfoStandard, &empty) && empty.nFileSizeLow == 0 &&
+                    CompareFileTime(&empty.ftLastWriteTime, &item.ftLastWriteTime) == 0 &&
                     count_in_file(s->rclone_log, "|cat|") == cats,
-                "A deletion marker is not copied, and the user is told why");
+                "A deletion marker is copied as an empty file, dated when the file was deleted");
     EXPECT_TRUE(properties_with_dialog(p, total_cmd, path, &answer) == FS_EXEC_OK && answer.found &&
                     wcscmp(answer.initial, before_marker) == 0 &&
                     wcsstr(answer.details, L"Deletion marker: the file was deleted at ") != NULL,
