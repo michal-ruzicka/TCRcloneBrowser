@@ -1661,6 +1661,18 @@ static BOOL go_to_folder(HWND total_cmd, const WCHAR* folder) {
     return TRUE;
 }
 
+/*
+ * Opens the clipboard for `owner`, trying for up to half a second: clipboard history, managers and
+ * remote desktops hold it for moments after each change
+ */
+static BOOL open_clipboard(HWND owner) {
+    for (int i = 0; i < 25; ++i) {
+        if (OpenClipboard(owner)) return TRUE;
+        Sleep(20);
+    }
+    return FALSE;
+}
+
 static BOOL copy_to_clipboard(HWND owner, const WCHAR* text) {
     size_t bytes = (wcslen(text) + 1) * sizeof(WCHAR);
     HGLOBAL mem  = GlobalAlloc(GMEM_MOVEABLE, bytes);
@@ -1671,7 +1683,7 @@ static BOOL copy_to_clipboard(HWND owner, const WCHAR* text) {
     }
     memcpy(data, text, bytes);
     GlobalUnlock(mem);
-    if (!OpenClipboard(owner)) {
+    if (!open_clipboard(owner)) {
         GlobalFree(mem);
         return FALSE;
     }

@@ -609,7 +609,15 @@ static int properties_with_dialog(const Plugin* p, HWND main_win, const WCHAR* r
 /* The clipboard's text into `out` ("" when it holds none); `set` non-NULL: puts that there first */
 static void clipboard_text(const WCHAR* set, WCHAR* out, size_t cap) {
     out[0] = L'\0';
-    if (!OpenClipboard(NULL)) return;
+    BOOL open = FALSE; /* Other programs hold it for moments after each change */
+    for (int i = 0; i < 250 && !open; ++i) {
+        open = OpenClipboard(NULL);
+        if (!open) Sleep(20);
+    }
+    if (!open) {
+        printf("  the clipboard could not be opened (error %lu)\n", GetLastError());
+        return;
+    }
     if (set) {
         size_t bytes = (wcslen(set) + 1) * sizeof(WCHAR);
         HGLOBAL mem  = GlobalAlloc(GMEM_MOVEABLE, bytes);
