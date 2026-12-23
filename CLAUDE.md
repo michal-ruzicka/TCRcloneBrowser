@@ -169,6 +169,13 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   marker after it, else the version's). Kept in the listing cache like any
   folder; F5 without it lists the file's versions again
   (`latest_earlier_version`).
+- **Files with earlier versions**: `<remote> [versions]`
+  (`WfxParsedPath.history`, `history_operation`) lists such files as folders,
+  marked in `dwReserved1` (`HISTORY_FILE_MARK`) in the cached listing; a path
+  not in the cache is a file when it has versions. Below a file it is the same
+  listing as `<file>\`. A deletion marker is copied as an empty file (an
+  error would stop the copy of a whole folder at each one); one not in the
+  cache is looked up first.
 - **Properties dialog** (`IDD_AS_OF`, `show_as_of`): details of a file from
   `lsjson --stat --metadata` (`--hash` only for `type_stores_hashes`: local
   and sftp compute hashes by reading the file), formatted and sanitized by

@@ -384,6 +384,7 @@ static void test_entries(void) {
         EXPECT_TRUE(deleted[i] < 0 ? st == LISTING_SKIP
                                    : st == LISTING_OK && listing_entry_deleted(&e, latest) == deleted[i],
                     "An earlier version without its latest is a deleted file");
+        EXPECT_TRUE(deleted[i] < 0 || listing_entry_earlier(&e) == (i >= 2 && i <= 4), "The earlier versions");
         if (i == 1) EXPECT_TRUE(strcmp(e.first, "a") == 0 && e.nested && !e.is_dir, "In the folder a");
         if (i == 5) EXPECT_TRUE(strcmp(e.first, "d") == 0 && !e.nested && e.is_dir, "The folder d itself");
     }

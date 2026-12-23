@@ -43,7 +43,8 @@ builds.
   `--s3-version-at`, `--b2-version-at`), telling whether the bucket keeps
   earlier versions at all. On a file, **File versions** lists every version
   of it, named by the time it was stored, to view or copy; **Deleted files**
-  lists the files deleted from a folder and when. See
+  lists the files deleted from a folder and when. On a folder, **File
+  versions** shows which files in it have earlier versions. See
   [Earlier Versions](#earlier-versions-altenter).
 - **Properties (`Alt+Enter`)** of a file: its size, times, MIME type,
   storage class, hashes where the remote stores them, and its metadata; of
@@ -332,6 +333,25 @@ latest report.docx                             5 120   20.12.2026 10:30
   a marker. A version stored empty between the two would be taken for one.
   B2 hides the files it marks deleted from rclone's listing altogether, so
   there is no deletion time on B2.
+
+#### Files With Earlier Versions
+
+On a folder, a bucket or the remote itself, **`File versions`** goes to the
+folder under `<remote> [versions]`:
+
+```
+\\\TCRcloneBrowser\<alias>\<remote> [versions]\<bucket>\docs\
+```
+
+It lists only the files that have earlier versions, deleted ones included,
+and the folders that hold such files. Each file is shown as a folder, dated as
+its newest version; inside are its versions, as above. `F5` on a folder there
+copies every version of the files in it, each file's in a folder of its own.
+A deletion marker becomes an empty file.
+
+It costs one `rclone lsjson --s3-versions` of the folder and one of everything
+below it, to leave out folders without earlier versions (with the same limit
+of 5 seconds, after which all are shown; the buckets of a remote always are).
 
 #### Deleted Files
 

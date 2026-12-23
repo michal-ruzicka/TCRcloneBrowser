@@ -115,7 +115,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         if (st == LISTING_BAD_JSON) break;
         if (st != LISTING_OK) continue;
         CHECK(strlen(entry.path) < sizeof(entry.path) && !strchr(entry.first, '/'));
-        (void)listing_entry_deleted(&entry, latest);
+        if (listing_entry_deleted(&entry, latest)) CHECK(listing_entry_earlier(&entry));
     }
     char remote[64], bucket[16];
     if (!listing_parse_features(text, size, remote, sizeof(remote), bucket, sizeof(bucket))) {

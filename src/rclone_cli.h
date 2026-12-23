@@ -343,14 +343,21 @@ RcloneResult rclone_list_folder(
     size_t err_capacity
 );
 
+/* What rclone_folders_holding() looks for below a folder */
+typedef enum {
+    RCLONE_HOLDS_ANYTHING, /* What is there at the options' version_at */
+    RCLONE_HOLDS_DELETED,  /* A deleted file: an earlier version without a latest */
+    RCLONE_HOLDS_EARLIER   /* A file with an earlier version */
+} RcloneHolds;
+
 /*
  * Which folders among `items` (rclone_list_folder or rclone_list_versions of the same folder)
  * hold something: holds[i] becomes TRUE for those. rclone lists the S3 and B2 folders of an earlier
  * time, and with versions, by any version ever stored below them, also by later or deleted ones.
  *
  * Runs `rclone lsjson -R --no-modtime -- <remote>:<subpath>`, which lists everything below, and
- * stops it once every folder is found. `deleted` FALSE: what is there at the options' version_at;
- * TRUE: deleted files, among the versions. RCLONE_ERR_TIMEOUT after options->timeout_ms: a folder
+ * stops it once every folder is found; with the versions for all but RCLONE_HOLDS_ANYTHING.
+ * RCLONE_ERR_TIMEOUT after options->timeout_ms: a folder
  * not found until then may still hold something.
  */
 RcloneResult rclone_folders_holding(
@@ -358,7 +365,7 @@ RcloneResult rclone_folders_holding(
     const RcloneAccess* access,
     const WCHAR* remote,
     const WCHAR* subpath,
-    BOOL deleted,
+    RcloneHolds what,
     const RcloneExecOptions* options,
     const WIN32_FIND_DATAW* items,
     size_t count,

@@ -1645,8 +1645,8 @@ static void fake_versions(FakeSetup* s, HWND total_cmd) {
                 "...the folder below the time");
     answer.button = IDCANCEL;
     EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk\\vers", &answer) == FS_EXEC_OK && answer.found &&
-                    !answer.versions_enabled,
-                "On a folder: no File versions");
+                    answer.versions_enabled,
+                "On a folder: File versions too");
     EXPECT_TRUE(command_is(&answer, s->dir, L"lsl \"fk:vers\" --s3-versions --max-depth 1"),
                 "...the command lists the earlier versions too");
     EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\vers\\report.docx", names, _countof(names), NULL) == 4,
@@ -1732,6 +1732,52 @@ static void fake_versions(FakeSetup* s, HWND total_cmd) {
     EXPECT_TRUE(list_names(p, L"\\Plain\\fk [2026-12-01 12.00.00]", names, _countof(names), NULL) == 5 &&
                     count_in_file(s->rclone_log, "|lsjson|-R|") == below,
                 "The buckets at the root of the remote are all shown, and not read");
+
+    /* The files of a folder that have earlier versions: "File versions" on it, "<remote> [versions]" */
+    reset_callbacks(1);
+    answer.button    = 1007;
+    g_copydata.count = 0;
+    EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk\\vers", &answer) == FS_EXEC_OK, "File versions of a folder");
+    pump_messages(300);
+    EXPECT_TRUE(g_copydata.count == 1 && copydata_path(got, _countof(got)) &&
+                    wcscmp(got, L"\\\\\\TCRcloneBrowser\\Plain\\fk [versions]\\vers\\") == 0,
+                "...goes to <remote> [versions]");
+    WIN32_FIND_DATAW entry;
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [versions]\\vers", names, _countof(names), NULL) == 5 &&
+                    wcscmp(names, L"gone.txt|olddir|other.txt|report-v2026-10-01-000000-000.docx|report.docx|") == 0 &&
+                    find_entry(p, L"\\Plain\\fk [versions]\\vers", L"report.docx", &entry) &&
+                    (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0,
+                "Listed: the files with earlier versions, as folders, also a deleted one, and the folders holding such files");
+    runs = count_lines(s->rclone_log);
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [versions]\\vers\\report.docx", names, _countof(names), NULL) == 4 &&
+                    wcsstr(names, L"latest report.docx|") && count_lines(s->rclone_log) == runs + 2,
+                "...in each its versions, listed at once");
+    swprintf_s(path, _countof(path), L"\\Plain\\fk [versions]\\vers\\report.docx\\%ls report.docx", newer);
+    EXPECT_TRUE(get_file(p, path, s->local, FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_OK &&
+                    file_is(s->local, "2026-12-01T12:00:00.250999999Z"),
+                "...copied from there");
+    swprintf_s(path, _countof(path), L"\\Plain\\fk [versions]\\vers\\report.docx\\%ls (deleted) report.docx", marker);
+    EXPECT_TRUE(s->p.disconnect_w(root) || TRUE, "Listings dropped");
+    EXPECT_TRUE(get_file(p, path, s->local, FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_OK && g_e2e_msg_dialogs == 0 &&
+                    GetFileAttributesExW(s->local, GetFileExInfoStandard, &empty) && empty.nFileSizeLow == 0,
+                "...a deletion marker as an empty file, also when not listed lately");
+    EXPECT_TRUE(get_file(p, L"\\Plain\\fk\\vers\\report.docx\\2020-01-01 00.00.00.000 +0000 (deleted) report.docx",
+                         s->local, FS_COPYFLAGS_OVERWRITE, NULL) != FS_FILE_OK ||
+                    !GetFileAttributesExW(s->local, GetFileExInfoStandard, &empty) || empty.nFileSizeLow != 0,
+                "...but no file for a deletion that never was");
+    answer.button = IDCANCEL;
+    EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk [versions]\\vers\\report.docx", &answer) == FS_EXEC_OK &&
+                    wcsstr(answer.details, L"Type: file\r\n") && answer.versions_enabled && !answer.size_enabled &&
+                    command_is(&answer, s->dir, L"lsl \"fk:vers/report.docx\""),
+                "Alt+Enter on such a file: the file, not a folder");
+    EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk [versions]\\vers", &answer) == FS_EXEC_OK &&
+                    !answer.versions_enabled && answer.deleted_enabled && answer.time_enabled,
+                "...on a folder there");
+    EXPECT_TRUE(s->p.disconnect_w(root) || TRUE, "Listings dropped");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [versions]\\vers\\gone.txt", names, _countof(names), NULL) == 3 &&
+                    list_names(p, L"\\Plain\\fk [versions]\\folders", names, _countof(names), NULL) == 2 &&
+                    wcscmp(names, L"gone|live|") == 0,
+                "Not listed before: a deleted file's versions; a folder, without those having no earlier versions");
 
     /* The deleted files of a folder: "Deleted files", "<remote> [deleted]" */
     g_copydata.count = 0;
@@ -1889,6 +1935,9 @@ static void fake_as_of(FakeSetup* s) {
                     error == ERROR_PATH_NOT_FOUND && g_e2e_msg_dialogs == 1 &&
                     wcsstr(g_e2e_last_msg, L"Deleted files are listed only on S3 and B2"),
                 "No deleted files of a remote of type local, and the user is told why");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [versions]\\vers", names, _countof(names), &error) == -1 &&
+                    error == ERROR_PATH_NOT_FOUND && wcsstr(g_e2e_last_msg, L"Earlier versions of files are listed only on"),
+                "...nor files with earlier versions");
 
     /* Type s3: offered without VersionAt; Alt+Enter in a bucket reads its versioning */
     EXPECT_TRUE(s->p.disconnect_w(root) || TRUE, "Remembered types dropped");

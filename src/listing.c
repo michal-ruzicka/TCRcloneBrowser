@@ -237,6 +237,15 @@ int listing_entry_deleted(const ListingEntry* e, char* latest) {
     return 0;
 }
 
+int listing_entry_earlier(const ListingEntry* e) {
+    if (e->is_dir) return 0;
+    if (e->path_cut) return 1; /* Not known: better a folder too many */
+    const char* slash = strrchr(e->path, '/');
+    char base[LISTING_PATH_BYTES];
+    uint64_t ticks = 0;
+    return listing_version_split(slash ? slash + 1 : e->path, base, sizeof(base), &ticks) == LISTING_VERSION_OLDER;
+}
+
 int listing_version_of(const char* name, const char* file, uint64_t* ticks) {
     if (!name || !file || !ticks) return LISTING_VERSION_NONE;
     *ticks = 0;

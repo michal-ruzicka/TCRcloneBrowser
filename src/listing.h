@@ -82,6 +82,9 @@ ListingStatus listing_stream_entry(ListingStream* s, const char* line, size_t le
  */
 int listing_entry_deleted(const ListingEntry* e, char* latest);
 
+/* 1 when `e` is an earlier version of a file, as rclone names it */
+int listing_entry_earlier(const ListingEntry* e);
+
 /* TRUE (1) when the stream ended after "]": a complete listing */
 int listing_stream_complete(const ListingStream* s);
 

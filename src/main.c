@@ -873,6 +873,7 @@ typedef struct {
     ULONGLONG as_of_ticks;                     /* The label's instant (FILETIME ticks, UTC), when version_at is set */
     int as_of_offset;                          /* Its zone: written, else the local one then (minutes east of UTC) */
     BOOL deleted;                              /* "<remote> [deleted]": the files deleted from each folder */
+    BOOL history;                              /* "<remote> [versions]": the files that have earlier versions */
     const WCHAR* subpath; /* Below the remote: L"" or "\..." (points into the caller's path) */
 } WfxParsedPath;
 
@@ -895,6 +896,13 @@ typedef struct {
  * remote that lists versions): each as its latest earlier version, dated when it was deleted
  */
 #define DELETED_LABEL L"deleted"
+/*
+ * "<remote> [versions]": the remote's folders with only the files that have earlier versions, also
+ * deleted ones: each shown as a folder, the folder of its versions, and marked in dwReserved1 (which
+ * Total Commander does not use) so that the plugin tells it from a folder of the remote
+ */
+#define HISTORY_LABEL L"versions"
+#define HISTORY_FILE_MARK 0x53524556u
 
 static ULONGLONG filetime_ticks(const FILETIME* ft) {
     return ((ULONGLONG)ft->dwHighDateTime << 32) | ft->dwLowDateTime;
@@ -968,6 +976,11 @@ static BOOL split_as_of(WfxParsedPath* out) {
     if (!open || open == out->remote || open[-1] != L' ') return FALSE;
     if (wcscmp(open + 1, DELETED_LABEL L"]") == 0) {
         out->deleted = TRUE;
+        open[-1]     = L'\0';
+        return TRUE;
+    }
+    if (wcscmp(open + 1, HISTORY_LABEL L"]") == 0) {
+        out->history = TRUE;
         open[-1]     = L'\0';
         return TRUE;
     }
@@ -1579,13 +1592,13 @@ static void as_of_refusal(const RcloneConfigEntry* entry, const WCHAR* remote, c
  */
 static RcloneResult check_as_of(const PluginConfig* cfg, const RcloneConfigEntry* entry, const WfxParsedPath* where,
                                 const RcloneExecOptions* exec, WCHAR* err, size_t err_cap) {
-    if (where->deleted) {
+    if (where->deleted || where->history) {
         BOOL offered     = FALSE;
         RcloneResult res = versions_offered(cfg, entry, where->remote, exec, &offered, NULL, err, err_cap);
         if (res != RCLONE_OK || offered) return res;
         _snwprintf_s(err, err_cap, _TRUNCATE,
-                     L"Deleted files are listed only on S3 and B2 remotes offered as of a time (VersionAt); "
-                     L"'%ls' is not one.", where->remote);
+                     L"%ls files are listed only on S3 and B2 remotes offered as of a time (VersionAt); "
+                     L"'%ls' is not one.", where->deleted ? L"Deleted" : L"Earlier versions of", where->remote);
         report_plugin_error(entry->alias, err);
         return RCLONE_ERR_PATH_NOT_FOUND;
     }
@@ -1764,7 +1777,7 @@ typedef struct {
     WCHAR prefix[3 * MAX_PATH + 8]; /* "\\\<root>\<alias>\<remote>" */
     WCHAR rest[1024];               /* The folder below the remote: "" or "\a\b" */
     WCHAR folder[AS_OF_FOLDER_CHARS]; /* What the dialog shows; "" while the time is not one */
-    WCHAR versions[AS_OF_FOLDER_CHARS]; /* The folder of the file's versions; "": none offered */
+    WCHAR versions[AS_OF_FOLDER_CHARS]; /* The file's versions, or the folder's ("<remote> [versions]"); "": none offered */
     WCHAR deleted[AS_OF_FOLDER_CHARS];  /* The folder's deleted files ("<remote> [deleted]"); "": none offered */
     HWND total_cmd;                   /* Total Commander's main window, NULL when unknown: no "Go to folder" */
     BOOL as_of;                       /* The remote is offered as of a time; else `note` says why not */
@@ -1979,8 +1992,9 @@ static void props_go_or_copy(HWND dlg, AsOfDialog* d, const WCHAR* folder, int i
 /*
  * IDD_AS_OF, the properties of a folder or file: its details on top, read before the dialog
  * opened; "Size" counts the files below a folder and "Space" reads the remote's space, each on a
- * worker thread that the same button (then "Stop") stops. "File versions" (a file of a remote that
- * lists versions) goes to the folder of the file's versions and "Deleted files" to the folder's
+ * worker thread that the same button (then "Stop") stops. "File versions" (on a remote that
+ * lists versions) goes to the folder of the file's versions, or to the folder's files that have
+ * earlier ones, and "Deleted files" to the folder's
  * deleted files, or copy their path without Total Commander's window.
  *
  * Below, the remote as of a time, where it is offered: the time typed (it has the focus, selected)
@@ -2390,7 +2404,8 @@ static DECLSPEC_NOINLINE int show_as_of(HWND main_win, const WCHAR* remote_name,
     BOOL known      = folder || is_version;
     if (!known && version.listed) {
         known  = TRUE;
-        folder = (version.item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        folder = (version.item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                 !(where->history && version.item.dwReserved1 == HISTORY_FILE_MARK);
     }
     /* A file of "<remote> [deleted]" as listed: its latest earlier version's time in ftCreationTime */
     BOOL deleted_file = where->deleted && !is_version && version.listed && !version.in_versions && !folder;
@@ -2447,6 +2462,7 @@ static DECLSPEC_NOINLINE int show_as_of(HWND main_win, const WCHAR* remote_name,
                 details_add(d->details, cap, L"Folder %ls:%.*ls\n", where->remote, (int)path_len, sub);
             }
             if (where->deleted) details_add(d->details, cap, L"Listed: the files deleted from it\n");
+            if (where->history) details_add(d->details, cap, L"Listed: the files with earlier versions\n");
             details_add(d->details, cap, L"Size counts the files below it, Space reads the remote's.\n");
         } else if (is_version && version.marker) {
             local_label(version.ticks, label, _countof(label));
@@ -2501,6 +2517,9 @@ static DECLSPEC_NOINLINE int show_as_of(HWND main_win, const WCHAR* remote_name,
                     details_add(d->details, cap, L"(No hashes: a remote of type %ls would compute them from the "
                                                  L"whole file.)\n", pr->known.type[0] != L'\0' ? pr->known.type : L"unknown");
                 }
+            } else if (details == RCLONE_ERR_PATH_NOT_FOUND && where->history) {
+                details_add(d->details, cap, L"File %ls:%.*ls\nIt is deleted; File versions lists its versions.\n",
+                            where->remote, (int)path_len, sub);
             } else {
                 details_add(d->details, cap, L"The details could not be read%ls%ls\n",
                             details == RCLONE_ERR_CANCELLED ? L" (cancelled)" : L": ",
@@ -2549,6 +2568,9 @@ static DECLSPEC_NOINLINE int show_as_of(HWND main_win, const WCHAR* remote_name,
         if (is_file && versions_listed) {
             _snwprintf_s(d->versions, _countof(d->versions), _TRUNCATE, L"\\\\\\%ls\\%ls\\%ls\\%.*ls\\", cfg.root_name,
                          entry->alias, where->deleted ? where->remote : where->remote_folder, (int)path_len, sub);
+        } else if (folder && versions_listed && !where->history) {
+            _snwprintf_s(d->versions, _countof(d->versions), _TRUNCATE, L"%ls [%ls]%ls\\", d->prefix, HISTORY_LABEL,
+                         d->rest);
         }
         if (versions_listed && !where->deleted) {
             _snwprintf_s(d->deleted, _countof(d->deleted), _TRUNCATE, L"%ls [%ls]%ls\\", d->prefix, DELETED_LABEL,
@@ -2571,7 +2593,7 @@ static DECLSPEC_NOINLINE int show_as_of(HWND main_win, const WCHAR* remote_name,
                       _countof(d->command));
 
         /* Size and Space */
-        d->size_offered   = folder && !where->deleted;
+        d->size_offered   = folder && !where->deleted && !where->history;
         d->job.cfg        = &cfg;
         d->job.entry      = entry;
         d->job.remote     = where->remote;
@@ -2941,13 +2963,13 @@ static const WCHAR* last_component(const WCHAR* subpath) {
 
 /*
  * Leaves out of a listing of `where` (`items`, `*count` changes) the folders that hold nothing:
- * as of a time, those with only later or then deleted files below them; with `deleted`, those
- * without deleted files. rclone lists them all (rclone_folders_holding). When that is not known
+ * as of a time, those with only later or then deleted files below them; else those without deleted
+ * files, or without earlier versions (`what`). rclone lists them all (rclone_folders_holding). When that is not known
  * within EMPTY_FOLDERS_TIMEOUT_MS, or rclone fails, every folder stays. So do
  * the folders at the root of an S3 or B2 remote, its buckets: reading them all would take too long.
  * Only ESC is returned as a failure.
  */
-static RcloneResult drop_empty_folders(const ConfigCall* call, const WfxParsedPath* where, BOOL deleted,
+static RcloneResult drop_empty_folders(const ConfigCall* call, const WfxParsedPath* where, RcloneHolds what,
                                        WIN32_FIND_DATAW* items, size_t* count) {
     size_t folders = 0;
     for (size_t i = 0; i < *count; ++i) {
@@ -2967,15 +2989,18 @@ static RcloneResult drop_empty_folders(const ConfigCall* call, const WfxParsedPa
     exec.timeout_ms        = EMPTY_FOLDERS_TIMEOUT_MS;
     WCHAR why[256];
     RcloneResult res = rclone_folders_holding(call->cfg->rclone_path, call->access, where->remote, where->subpath,
-                                              deleted, &exec, items, *count, holds, why, _countof(why));
+                                              what, &exec, items, *count, holds, why, _countof(why));
     if (res == RCLONE_OK) {
         size_t kept = 0;
         for (size_t i = 0; i < *count; ++i) {
             if ((items[i].dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 || holds[i]) items[kept++] = items[i];
         }
         if (kept < *count) {
-            conn_log(FALSE, call->entry->alias, L"%ls:%ls: %u folders left out, nothing %ls in them", where->remote,
-                     where->subpath, (unsigned)(*count - kept), deleted ? L"deleted" : L"was");
+            conn_log(FALSE, call->entry->alias, L"%ls:%ls: %u folders left out, %ls in them", where->remote,
+                     where->subpath, (unsigned)(*count - kept),
+                     what == RCLONE_HOLDS_DELETED   ? L"nothing deleted"
+                     : what == RCLONE_HOLDS_EARLIER ? L"no earlier versions"
+                                                    : L"nothing was");
         }
         *count = kept;
     } else if (res == RCLONE_ERR_TIMEOUT) {
@@ -3025,7 +3050,7 @@ static RcloneResult list_operation(const ConfigCall* call, void* ctx_ptr) {
         }
     }
     if (ctx->where->version_at[0] != L'\0') {
-        res = drop_empty_folders(call, ctx->where, FALSE, ctx->items, &ctx->count);
+        res = drop_empty_folders(call, ctx->where, RCLONE_HOLDS_ANYTHING, ctx->items, &ctx->count);
         if (res != RCLONE_OK) {
             free(ctx->items);
             ctx->items = NULL;
@@ -3186,7 +3211,7 @@ static RcloneResult deleted_operation(const ConfigCall* call, void* ctx_ptr) {
         }
     }
     free(list);
-    if (res == RCLONE_OK) res = drop_empty_folders(call, ctx->where, TRUE, ctx->items, &ctx->count);
+    if (res == RCLONE_OK) res = drop_empty_folders(call, ctx->where, RCLONE_HOLDS_DELETED, ctx->items, &ctx->count);
     if (res != RCLONE_OK) {
         free(ctx->items);
         ctx->items = NULL;
@@ -3194,6 +3219,67 @@ static RcloneResult deleted_operation(const ConfigCall* call, void* ctx_ptr) {
         return res;
     }
     conn_log(FALSE, call->entry->alias, L"%ls:%ls: %u deleted files and folders listed by rclone in %.1f s",
+             ctx->where->remote, ctx->where->subpath, (unsigned)ctx->count,
+             (double)(GetTickCount64() - started) / 1000.0);
+    return RCLONE_OK;
+}
+
+/*
+ * The folder `where->subpath` of "<remote> [versions]" (a DeletedContext, `with_deleted` unused):
+ * the folders that hold a file with earlier versions, and such files, each as a marked folder
+ * (HISTORY_FILE_MARK) dated as its newest version. A file named like a folder next to it (S3 allows
+ * that) is left out: Total Commander could not tell them apart.
+ */
+static RcloneResult history_operation(const ConfigCall* call, void* ctx_ptr) {
+    DeletedContext* ctx = (DeletedContext*)ctx_ptr;
+    ULONGLONG started   = GetTickCount64();
+    RcloneVersion* list = NULL;
+    size_t count        = 0;
+    RcloneResult res = rclone_list_versions(call->cfg->rclone_path, call->access, ctx->where->remote,
+                                            ctx->where->subpath, NULL, FALSE, call->exec, &list, &count, call->err,
+                                            call->err_cap);
+    if (res == RCLONE_OK && count > 0) {
+        ctx->items = (WIN32_FIND_DATAW*)calloc(count, sizeof(WIN32_FIND_DATAW));
+        if (!ctx->items) res = RCLONE_ERR_OUT_OF_MEMORY;
+    }
+    if (res == RCLONE_OK && count > 1) qsort(list, count, sizeof(RcloneVersion), compare_folder_versions);
+    for (size_t i = 0, end = 0; res == RCLONE_OK && i < count; i = end) {
+        BOOL dir      = (list[i].find.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        BOOL earlier  = FALSE;
+        size_t newest = i; /* The latest version sorts first (ticks 0), else the newest is the last */
+        for (end = i; end < count && wcscmp(list[end].find.cFileName, list[i].find.cFileName) == 0 &&
+                      ((list[end].find.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) == dir;
+             ++end) {
+            if (list[end].ticks == 0) continue;
+            earlier = TRUE;
+            if (list[i].ticks != 0) newest = end;
+        }
+        if (!dir && (!earlier || (ctx->count > 0 && wcscmp(ctx->items[ctx->count - 1].cFileName,
+                                                           list[i].find.cFileName) == 0))) {
+            continue;
+        }
+        WIN32_FIND_DATAW* item = &ctx->items[ctx->count++];
+        *item                  = list[newest].find;
+        if (!dir) {
+            if (list[newest].ticks != 0) set_filetime_ticks(&item->ftLastWriteTime, list[newest].ticks);
+            item->nFileSizeHigh = item->nFileSizeLow = 0;
+            item->dwReserved1   = HISTORY_FILE_MARK;
+        }
+    }
+    free(list);
+    if (res == RCLONE_OK) res = drop_empty_folders(call, ctx->where, RCLONE_HOLDS_EARLIER, ctx->items, &ctx->count);
+    if (res != RCLONE_OK) {
+        free(ctx->items);
+        ctx->items = NULL;
+        ctx->count = 0;
+        return res;
+    }
+    for (size_t i = 0; i < ctx->count; ++i) { /* Only now folders: they are not among those checked above */
+        if (ctx->items[i].dwReserved1 == HISTORY_FILE_MARK) {
+            ctx->items[i].dwFileAttributes = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY;
+        }
+    }
+    conn_log(FALSE, call->entry->alias, L"%ls:%ls: %u folders and files with earlier versions listed by rclone in %.1f s",
              ctx->where->remote, ctx->where->subpath, (unsigned)ctx->count,
              (double)(GetTickCount64() - started) / 1000.0);
     return RCLONE_OK;
@@ -3271,14 +3357,15 @@ HANDLE __stdcall FsFindFirstW(WCHAR* Path, WIN32_FIND_DATAW* FindData) {
      * versions. That it is a file comes from the listing of its folder Total Commander showed, else
      * from rclone listing the path (list_operation).
      */
-    BOOL names_file = FALSE;
+    BOOL names_file = FALSE, listed = FALSE;
     if (where.level == WFX_PATH_REMOTE && last_component(where.subpath)) {
         const WCHAR* file     = NULL;
         WCHAR* parent         = split_last(Path, &file);
         WIN32_FIND_DATAW item = {0};
         BOOL in_versions      = FALSE;
-        names_file = parent && listing_cache_find(parent, entry->path, file, &item, &in_versions) && !in_versions &&
-                     (item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+        listed     = parent && listing_cache_find(parent, entry->path, file, &item, &in_versions) && !in_versions;
+        names_file = listed && ((item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+                                (where.history && item.dwReserved1 == HISTORY_FILE_MARK));
         free(parent);
     }
 
@@ -3286,7 +3373,23 @@ HANDLE __stdcall FsFindFirstW(WCHAR* Path, WIN32_FIND_DATAW* FindData) {
     ULONGLONG generation = listing_cache_generation();
     ListContext ctx      = {&where, NULL, 0, FALSE};
     res                  = RCLONE_OK;
-    if (!names_file && where.deleted) {
+    if (!names_file && where.history) {
+        /* Not listed lately: a file if it has versions, else a folder */
+        if (!listed && last_component(where.subpath)) {
+            res        = list_versions_folder(&cfg, entry, &where, &exec, &ctx.items, &ctx.count, err_msg,
+                                              _countof(err_msg));
+            names_file = res == RCLONE_OK && ctx.count > 0;
+            if (res == RCLONE_ERR_PATH_NOT_FOUND) res = RCLONE_OK;
+        }
+        if (res == RCLONE_OK && !names_file) {
+            free(ctx.items);
+            DeletedContext history = {&where, FALSE, NULL, 0};
+            res = run_with_password(&cfg, entry, where.remote, NULL, &exec, history_operation, &history, err_msg,
+                                    _countof(err_msg));
+            ctx.items = history.items;
+            ctx.count = history.count;
+        }
+    } else if (!names_file && where.deleted) {
         RemoteType type;
         memset(&type, 0, sizeof(type));
         type_cache_get(entry->path, where.remote, &type); /* check_as_of() read it */

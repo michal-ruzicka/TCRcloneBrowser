@@ -45,6 +45,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--b2-versions`) named by the time it was stored; view or copy one, or
   `Alt+Enter` on it to see its folder as of that moment. On S3 it also
   lists when the file was deleted (`--s3-version-deleted`).
+- **Files with earlier versions:** on a folder, a bucket or a remote,
+  `File versions` goes to `<remote> [versions]\<folder>`, which lists the files
+  that have any, each as a folder of its versions.
 - **Deleted files:** the dialog's `Deleted files` goes to
   `<remote> [deleted]\<folder>`, which lists the files deleted from a folder,
   dated when they were deleted, to copy their last version.

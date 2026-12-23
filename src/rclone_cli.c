@@ -1340,7 +1340,7 @@ typedef struct {
     const FolderName* folders;
     size_t count, missing;
     BOOL* holds;
-    BOOL deleted;
+    RcloneHolds what;
 } HoldingState;
 
 static int compare_folder_names(const void* a, const void* b) {
@@ -1354,7 +1354,9 @@ static RcloneResult holding_line(const char* line, size_t len, void* ctx) {
     if (s == LISTING_SKIP) return RCLONE_OK;
     const ListingEntry* e = &st->entry;
     /* Something in a folder; as of a time also the folder itself (an object "<folder>/") */
-    BOOL counts = st->deleted ? listing_entry_deleted(e, st->latest) && e->nested : e->nested || e->is_dir;
+    BOOL counts = st->what == RCLONE_HOLDS_DELETED   ? listing_entry_deleted(e, st->latest) && e->nested
+                  : st->what == RCLONE_HOLDS_EARLIER ? e->nested && listing_entry_earlier(e)
+                                                     : e->nested || e->is_dir;
     if (!counts || e->first[0] == '\0' || strcmp(e->first, st->last) == 0) return RCLONE_OK;
     memcpy(st->last, e->first, strlen(e->first) + 1);
     WCHAR name[MAX_PATH];
@@ -1373,7 +1375,7 @@ RcloneResult rclone_folders_holding(
     const RcloneAccess* access,
     const WCHAR* remote,
     const WCHAR* subpath,
-    BOOL deleted,
+    RcloneHolds what,
     const RcloneExecOptions* options,
     const WIN32_FIND_DATAW* items,
     size_t count,
@@ -1414,7 +1416,7 @@ RcloneResult rclone_folders_holding(
     run_options.low_level_retries = -1;
     if (access->options) run_options = *access->options;
     run_options.no_modtime = TRUE;
-    if (deleted) {
+    if (what != RCLONE_HOLDS_ANYTHING) {
         run_options.version_at[0] = L'\0';
         run_options.versions      = TRUE;
     }
@@ -1429,7 +1431,7 @@ RcloneResult rclone_folders_holding(
     st->folders = folders;
     st->count = st->missing = n;
     st->holds   = holds;
-    st->deleted = deleted;
+    st->what    = what;
     RcloneExecOptions opts;
     memset(&opts, 0, sizeof(opts));
     if (options) opts = *options;
