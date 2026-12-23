@@ -263,8 +263,12 @@ then local time by Windows' rules.
   folder as of a time, that time is proposed, else the current time.
 - The dialog says whether the bucket keeps earlier versions: for an S3
   bucket the plugin asks rclone (`rclone backend versioning`, read only - see
-  below); a bucket that never had versioning would show what is there now,
-  less what was added since.
+  below). In a bucket that never had versioning there is nothing earlier to
+  show, so the time, `File versions` and `Deleted files` are disabled. They
+  stay enabled where versioning was suspended (older versions may be left),
+  where rclone could not read it, and at the root of a remote with several
+  buckets. A `<remote> [<time>]` path typed by hand is not checked: such a
+  bucket then shows what is there now, less what was added since.
 - Folders that held nothing at that time are left out. rclone lists a folder
   as soon as any version was ever stored below it, so the plugin reads
   everything below the folder once more to tell (`rclone lsjson -R`). On a

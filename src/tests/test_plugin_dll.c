@@ -1970,15 +1970,25 @@ static void fake_as_of(FakeSetup* s) {
     reset_callbacks(1);
     answer.time   = NULL;
     answer.button = IDCANCEL;
+    EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk\\ver-on", &answer) == FS_EXEC_OK &&
+                    answer.versions_enabled && answer.deleted_enabled,
+                "A bucket with versioning: File versions and Deleted files");
+    EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk\\ver-off", &answer) == FS_EXEC_OK &&
+                    !answer.versions_enabled && !answer.deleted_enabled && !answer.time_enabled &&
+                    !answer.go_enabled && !answer.found && answer.default_id == IDCANCEL,
+                "A bucket that never had versioning: neither, nor an earlier time");
     EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk\\ver-off\\a.txt", &answer) == FS_EXEC_OK &&
-                    answer.found && wcsstr(answer.note, L"keeps no earlier versions (versioning Unversioned)"),
-                "A bucket without versioning: said so");
-    EXPECT_TRUE(wcsstr(answer.path, L"\\Plain\\fk [") != NULL && wcsstr(answer.path, L"]\\ver-off\\") != NULL &&
+                    !answer.versions_enabled && !answer.deleted_enabled &&
+                    !answer.time_enabled && wcsstr(answer.note, L"keeps no earlier versions (versioning Unversioned)"),
+                "...on a file in it too; the note says why");
+    EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk\\ver-on\\a.txt", &answer) == FS_EXEC_OK && answer.found,
+                "On a file in a bucket with versioning");
+    EXPECT_TRUE(wcsstr(answer.path, L"\\Plain\\fk [") != NULL && wcsstr(answer.path, L"]\\ver-on\\") != NULL &&
                     wcsstr(answer.path, L"a.txt") == NULL,
                 "...a file's folder");
     answer.time = L"2026-02-30";
     EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk\\denied", &answer) == FS_EXEC_OK && answer.found &&
-                    wcsstr(answer.note, L"could not be read: ") && wcsstr(answer.note, L"AccessDenied") &&
+                    answer.versions_enabled && wcsstr(answer.note, L"could not be read: ") && wcsstr(answer.note, L"AccessDenied") &&
                     wcsstr(answer.path, L"Not a date and time") && !answer.go_enabled,
                 "Versioning that cannot be read is a note; a day that does not exist disables Go to folder");
     answer.time = L"";

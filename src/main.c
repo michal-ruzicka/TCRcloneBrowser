@@ -2001,7 +2001,7 @@ static void props_go_or_copy(HWND dlg, AsOfDialog* d, const WCHAR* folder, int i
  * names the folder below; "Go to folder" (the default, also Enter) closes and has Total Commander
  * go there, "Copy path" copies the path and closes, Close (also Esc) closes. Without Total
  * Commander's window "Go to folder" is disabled and "Copy path" the default. Where it is not
- * offered, the note says why and Close is the default.
+ * offered, or the bucket keeps no versions, the note says why and Close is the default.
  *
  * At the bottom the rclone command listing the path (props_command); "Copy command" copies it and
  * closes.
@@ -2135,8 +2135,8 @@ static void as_of_note(const AsOfProbe* pr, const WCHAR* bucket, WCHAR* out, siz
                          L"replaced them.", bucket);
         } else {
             _snwprintf_s(out, cap, _TRUNCATE,
-                         L"Bucket '%ls' keeps no earlier versions (versioning %ls): it would show as it is now, "
-                         L"less what was added since.", bucket, pr->status);
+                         L"Bucket '%ls' keeps no earlier versions (versioning %ls): there is no earlier time, and no "
+                         L"deleted file, to show.", bucket, pr->status);
         }
     } else if (wcscmp(pr->known.type, L"s3") == 0) {
         wcsncpy_s(out, cap, L"Applies to every bucket of the remote; Alt+Enter in a bucket tells whether it keeps "
@@ -2445,7 +2445,9 @@ static DECLSPEC_NOINLINE int show_as_of(HWND main_win, const WCHAR* remote_name,
         wmemcpy(d->rest + 1, sub, rest_len);
         d->rest[rest_len + 1] = L'\0';
     }
-    BOOL versions_listed = offered && type_keeps_versions(pr->known.type);
+    /* Not in a bucket that never had versioning: there is nothing to list (suspended, it may have older ones) */
+    BOOL unversioned     = pr->versioning_read && pr->versioning == RCLONE_OK && _wcsicmp(pr->status, L"Unversioned") == 0;
+    BOOL versions_listed = offered && type_keeps_versions(pr->known.type) && !unversioned;
     int rc = FS_EXEC_OK;
     if (res != RCLONE_OK) {
         log_write(L"Properties of %ls: %ls", remote_name, err_msg);
@@ -2530,7 +2532,7 @@ static DECLSPEC_NOINLINE int show_as_of(HWND main_win, const WCHAR* remote_name,
         }
 
         /* The remote as of a time */
-        d->as_of = offered;
+        d->as_of = offered && !unversioned; /* Else only what is there now, less what was added since */
         _snwprintf_s(d->title, _countof(d->title), _TRUNCATE, L"%ls properties", where->remote);
         _snwprintf_s(d->what, _countof(d->what), _TRUNCATE,
                      is_version && version.ticks != 0
