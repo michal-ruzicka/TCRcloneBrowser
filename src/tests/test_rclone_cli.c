@@ -550,6 +550,53 @@ static void test_remote_type(void) {
                 "An unusable remote name is refused before rclone runs");
 }
 
+/* Through aliases and crypt remotes to what they store on, and to the bucket there */
+static void test_storage_of(void) {
+    static const RcloneRemoteInfo list[] = {
+        {L"s3", L"s3", L"", FALSE, L"", L""},
+        {L"b2", L"b2", L"", FALSE, L"", L""},
+        {L"crypt", L"crypt", L"s3:bkt/enc", FALSE, L"s3", L""},
+        {L"alias", L"alias", L"s3:/bkt", FALSE, L"s3", L""},
+        {L"deep", L"crypt", L"alias:enc/x", FALSE, L"alias", L""},
+        {L"twice", L"alias", L"crypt:dir", FALSE, L"crypt", L""},
+        {L"root", L"crypt", L"b2:", FALSE, L"b2", L""},
+        {L"below", L"alias", L"root:dir", FALSE, L"root", L""},
+        {L"cut", L"alias", L"s3:", TRUE, L"s3", L""},
+        {L"over cut", L"crypt", L"cut:sub", FALSE, L"cut", L""},
+        {L"cut over", L"crypt", L"crypt:", TRUE, L"crypt", L""},
+        {L"fly", L"crypt", L":s3:", TRUE, L"", L""},
+        {L"local", L"crypt", L"C:/data", FALSE, L"", L""},
+        {L"chunks", L"chunker", L"s3:bkt", FALSE, L"s3", L""},
+        {L"over chunks", L"crypt", L"chunks:x", FALSE, L"chunks", L""},
+        {L"loop", L"crypt", L"pool:", FALSE, L"pool", L""},
+        {L"pool", L"alias", L"loop:", FALSE, L"loop", L""},
+        {L"missing", L"crypt", L"nothing:x", FALSE, L"nothing", L""},
+        {L"unset", L"crypt", L"", FALSE, L"", L""},
+    };
+    static const struct {
+        const WCHAR *remote, *name, *type, *bucket;
+    } known[] = {
+        {L"s3", L"s3", L"s3", L""},           {L"crypt", L"s3", L"s3", L"bkt"},
+        {L"deep", L"s3", L"s3", L"bkt"},      {L"twice", L"s3", L"s3", L"bkt"},
+        {L"root", L"b2", L"b2", L""},         {L"below", L"b2", L"b2", L""},
+        {L"over cut", L"s3", L"s3", L""},     {L"cut over", L"s3", L"s3", L"bkt"},
+        {L"fly", L"", L"s3", L""},            {L"local", L"", L"local", L""},
+        {L"over chunks", L"chunks", L"chunker", L"x"},
+    };
+    RcloneStorage out;
+    for (size_t i = 0; i < _countof(known); ++i) {
+        EXPECT_TRUE(rclone_storage_of(list, _countof(list), known[i].remote, &out) &&
+                        wcscmp(out.name, known[i].name) == 0 && wcscmp(out.type, known[i].type) == 0 &&
+                        wcscmp(out.bucket, known[i].bucket) == 0,
+                    "What a remote stores on");
+    }
+    static const WCHAR* const unknown[] = {L"loop", L"missing", L"unset", L"other"};
+    for (size_t i = 0; i < _countof(unknown); ++i) {
+        EXPECT_TRUE(!rclone_storage_of(list, _countof(list), unknown[i], &out) && out.type[0] == L'\0',
+                    "A loop, or a remote that is not there: not known");
+    }
+}
+
 /*
  * `rclone backend versioning -- <remote>:<bucket>`: read only. With one more argument the same
  * command would set versioning; fake_rclone prints VERSIONING SET for anything after the target.
@@ -1124,6 +1171,7 @@ int main(void) {
     test_read_version();
     test_list_remotes();
     test_remote_type();
+    test_storage_of();
     test_bucket_versioning();
     test_list_versions();
     test_details_size_about();

@@ -39,7 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an S3 bucket the dialog says whether it keeps earlier versions (`rclone
   backend versioning`, run only as a fixed, read-only command line).
   `[Config: <alias>] VersionAt` chooses the remotes; by default those of
-  type `s3` and `b2`, also behind an `alias` (`rclone backend features`).
+  type `s3` and `b2`, also behind an `alias` or `crypt` remote, whose names
+  and contents come decrypted.
 - **The versions of a file:** on a file, the dialog's `File versions` goes
   to `<file>\`, which lists every version of it (`--s3-versions`,
   `--b2-versions`) named by the time it was stored; view or copy one, or

@@ -62,7 +62,7 @@ because Total Commander enables an operation as soon as its symbol exists.
   `DriveSkipShortcuts`, `DriveSharedWithMe`, `DriveTrashedOnly`,
   `DriveExportFormats` (per alias: a second alias on the same file browses
   it differently), `VersionAt` (remotes offered as of a time; default: types
-  s3 and b2). Each maps to one option in `RcloneOptions`
+  s3 and b2, also behind an alias or crypt). Each maps to one option in `RcloneOptions`
   (`rclone_cli.c` writes it; export formats are re-checked there). Filters
   (`--exclude`, `--max-age`) are left out on purpose: rclone applies them
   after the backend sent the whole folder (only name filters spare S3's
@@ -138,7 +138,13 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   `rclone_describe_remotes` (`remotes.csv`) likewise keeps `type` and, of
   `remote`, no options: a connection string may hold keys rclone does not
   mask. An alias may start inside a bucket, so its first path component is
-  then no bucket (`RemoteType.bucket`).
+  then no bucket (`RemoteType.bucket`). For type `crypt`, `resolve_crypt`
+  follows `remote` in `config redacted` through alias and crypt
+  (`rclone_storage_of`) to S3 or B2 and goes by that type
+  (`RemoteType.crypt`): `backend features` stops at crypt, and `backend
+  versioning` must run on the remote underneath. rclone decrypts versioned
+  names; with `filename_encryption = off` the suffix comes behind the
+  extension (`a.txt-v...`, `listing_version_split`).
 - **Empty folders**: rclone filters files by version-at but not folders (S3
   `CommonPrefixes`, any version below counts), so `drop_empty_folders`
   removes those without a hit in one `lsjson -R --no-modtime` of the folder
@@ -153,7 +159,7 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   `<label with ms and zone> <file>` and `latest <file>`. That the path is a
   file comes from the parent's cached listing, else `list_operation`
   (`names_file`). Only s3/b2 types offered by VersionAt
-  (`versions_offered`; crypt cannot decrypt versioned names). Copying a
+  (`versions_offered`). Copying a
   version is `cat` of the file with `--s3-version-at` at the version's time;
   a version name is trusted only from a cached listing marked `versions`,
   else after `lsjson --stat` shows its folder is a file. rclone refuses

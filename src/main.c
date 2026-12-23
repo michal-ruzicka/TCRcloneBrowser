@@ -1420,7 +1420,14 @@ typedef struct {
     WCHAR type[RCLONE_WORD_CHARS]; /* "s3", "b2", "crypt"...; "alias" only when what it leads to is not known */
     BOOL alias;                    /* The type is that of the remote an alias leads to */
     WCHAR name[MAX_PATH];          /* That remote's name, "": defined on the fly */
-    WCHAR bucket[MAX_PATH];        /* The bucket such an alias starts in, "": none */
+    WCHAR bucket[MAX_PATH];        /* The bucket such an alias starts in, "": none; of a crypt remote, below */
+    /*
+     * A crypt remote, or an alias of one, that stores on S3 or B2: `type` is that of the remote it
+     * stores on, `store` its name ("": defined on the fly) and `bucket` the bucket there, "" when it
+     * is not known or chosen by the (encrypted) names at the root. rclone decrypts versions too.
+     */
+    BOOL crypt;
+    WCHAR store[MAX_PATH];
 } RemoteType;
 
 static SRWLOCK g_TypeLock = SRWLOCK_INIT;
@@ -1494,6 +1501,30 @@ typedef struct {
     WCHAR versioning_err[256];
 } AsOfProbe;
 
+/*
+ * When `known` is a crypt remote (`remote`, or what that alias leads to) storing on S3 or B2, makes
+ * it that (RemoteType.crypt), as the remotes' settings tell
+ */
+static RcloneResult resolve_crypt(const ConfigCall* call, const WCHAR* remote, RemoteType* known, WCHAR* err,
+                                  size_t err_cap) {
+    RcloneRemoteInfo* list = NULL;
+    size_t count           = 0;
+    RcloneResult res = rclone_describe_remotes(call->cfg->rclone_path, call->access, call->exec, &list, &count, err,
+                                               err_cap);
+    if (res != RCLONE_OK) return res;
+    RcloneStorage* storage = (RcloneStorage*)malloc(sizeof(RcloneStorage));
+    if (storage && rclone_storage_of(list, count, known->alias ? known->name : remote, storage) &&
+        type_keeps_versions(storage->type)) {
+        known->crypt = TRUE;
+        wcscpy_s(known->type, _countof(known->type), storage->type);
+        wcscpy_s(known->store, _countof(known->store), storage->name);
+        wcscpy_s(known->bucket, _countof(known->bucket), storage->bucket);
+    }
+    free(storage);
+    free(list);
+    return RCLONE_OK;
+}
+
 static RcloneResult as_of_probe_operation(const ConfigCall* call, void* ctx_ptr) {
     AsOfProbe* pr = (AsOfProbe*)ctx_ptr;
     if (pr->need_type) {
@@ -1503,7 +1534,9 @@ static RcloneResult as_of_probe_operation(const ConfigCall* call, void* ctx_ptr)
         if (res != RCLONE_OK) return res;
         BOOL resolved = TRUE;
         if (wcscmp(pr->known.type, L"alias") == 0) {
-            RemoteType behind = {{0}, TRUE, {0}, {0}};
+            RemoteType behind;
+            memset(&behind, 0, sizeof(behind));
+            behind.alias = TRUE;
             WCHAR why[256];
             res = rclone_alias_target(call->cfg->rclone_path, call->access, call->exec, pr->remote, behind.name,
                                       behind.type, behind.bucket, why, _countof(why));
@@ -1516,6 +1549,15 @@ static RcloneResult as_of_probe_operation(const ConfigCall* call, void* ctx_ptr)
             } else { /* Stays an alias of something unknown, asked again next time */
                 log_write(L"What the alias %ls leads to is not known: %ls", pr->remote, why);
             }
+        }
+        if (resolved && wcscmp(pr->known.type, L"crypt") == 0) {
+            WCHAR why[256];
+            res = resolve_crypt(call, pr->remote, &pr->known, why, _countof(why));
+            if (res == RCLONE_ERR_PASSWORD_NEEDED || res == RCLONE_ERR_WRONG_PASSWORD || res == RCLONE_ERR_CANCELLED) {
+                return res;
+            }
+            resolved = res == RCLONE_OK; /* Else it stays a crypt remote, asked again next time */
+            if (!resolved) log_write(L"What the crypt remote %ls stores on is not known: %ls", pr->remote, why);
         }
         if (resolved) type_cache_put(call->entry->path, pr->remote, &pr->known);
         pr->need_type = FALSE;
@@ -1531,11 +1573,16 @@ static RcloneResult as_of_probe_operation(const ConfigCall* call, void* ctx_ptr)
         pr->is_dir    = res == RCLONE_OK && (item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         pr->stat_done = TRUE;
     }
+    const WCHAR* asked  = pr->remote;
     const WCHAR* bucket = pr->known.bucket[0] != L'\0' ? NULL : pr->bucket; /* NULL: the one the alias starts in */
-    if ((bucket || (pr->alias_versioning && pr->known.bucket[0] != L'\0')) && !pr->versioning_read &&
-        wcscmp(pr->known.type, L"s3") == 0) {
-        pr->versioning = rclone_bucket_versioning(call->cfg->rclone_path, call->access, call->exec, pr->remote,
-                                                  bucket, pr->status, pr->versioning_err,
+    if (pr->known.crypt) { /* crypt has no such command: of the remote it stores on, when its bucket is known */
+        asked  = pr->known.store;
+        bucket = pr->alias_versioning && asked[0] != L'\0' && pr->known.bucket[0] != L'\0' ? pr->known.bucket : NULL;
+    }
+    if ((bucket || (pr->alias_versioning && !pr->known.crypt && pr->known.bucket[0] != L'\0')) &&
+        !pr->versioning_read && wcscmp(pr->known.type, L"s3") == 0) {
+        pr->versioning = rclone_bucket_versioning(call->cfg->rclone_path, call->access, call->exec, asked, bucket,
+                                                  pr->status, pr->versioning_err,
                                                   _countof(pr->versioning_err));
         /* Not being able to read it is only a note in the dialog; a password problem is the run's */
         if (pr->versioning == RCLONE_ERR_PASSWORD_NEEDED || pr->versioning == RCLONE_ERR_WRONG_PASSWORD ||
@@ -1549,7 +1596,7 @@ static RcloneResult as_of_probe_operation(const ConfigCall* call, void* ctx_ptr)
 
 /*
  * Whether `remote` may be shown as of a time: [Config: <alias>] VersionAt names it, or without
- * VersionAt its type, or that of the remote an alias leads to, is s3 or b2 (from the cache or
+ * VersionAt its type, or that of the remote an alias leads to or crypt stores on, is s3 or b2 (from the cache or
  * rclone; `probe` gets the type). A failure
  * to read the type is returned; *offered tells the answer.
  */
@@ -1575,9 +1622,9 @@ static RcloneResult as_of_offered(const PluginConfig* cfg, const RcloneConfigEnt
 
 /*
  * Whether the versions of files on `remote` are listed (the folder "<file>\", and "<remote>
- * [deleted]"): it is offered as of a time, and of type s3 or b2 - through crypt, rclone could not
- * decrypt the names it gives versions. *offered tells, `type` (RCLONE_WORD_CHARS, may be NULL)
- * gets the type; a failure to read it is returned.
+ * [deleted]"): it is offered as of a time, and of type s3 or b2, also behind an alias or
+ * crypt (RemoteType). *offered tells, `type` (RCLONE_WORD_CHARS, may be NULL) gets the type; a
+ * failure to read it is returned.
  */
 static RcloneResult versions_offered(const PluginConfig* cfg, const RcloneConfigEntry* entry, const WCHAR* remote,
                                      const RcloneExecOptions* exec, BOOL* offered, WCHAR* type, WCHAR* err,
@@ -1632,7 +1679,7 @@ static void as_of_refusal(const RcloneConfigEntry* entry, const WCHAR* remote, c
     } else {
         _snwprintf_s(out, cap, _TRUNCATE,
                      L"rclone shows earlier versions only of S3 and B2 remotes; '%ls' is of type '%ls'. For a remote "
-                     L"that stores on them (crypt, combine...), name it in VersionAt in [Config: %ls].",
+                     L"that stores on them (combine, union...), name it in VersionAt in [Config: %ls].",
                      remote, type[0] != L'\0' ? type : L"unknown", entry->alias);
     }
 }
@@ -2133,7 +2180,10 @@ static INT_PTR show_as_of_dialog(HWND owner, AsOfDialog* dialog) {
 
 /* What the dialog says about the remote keeping earlier versions */
 static void as_of_note(const AsOfProbe* pr, const WCHAR* bucket, WCHAR* out, size_t cap) {
-    if (wcscmp(pr->known.type, L"s3") == 0 && bucket) {
+    if (pr->known.crypt && wcscmp(pr->known.type, L"s3") == 0 && pr->known.bucket[0] == L'\0') {
+        wcsncpy_s(out, cap, L"Stored encrypted on S3. The plugin does not know in which bucket, so it cannot tell "
+                            L"whether that keeps earlier versions.", _TRUNCATE);
+    } else if (wcscmp(pr->known.type, L"s3") == 0 && bucket) {
         if (!pr->versioning_read || pr->versioning != RCLONE_OK) {
             _snwprintf_s(out, cap, _TRUNCATE, L"Whether bucket '%ls' keeps earlier versions could not be read%ls%ls",
                          bucket, pr->versioning_err[0] != L'\0' ? L": " : L".", pr->versioning_err);
@@ -2212,17 +2262,22 @@ static void details_add(WCHAR* out, size_t cap, const WCHAR* format, ...) {
     out[len] = L'\0';
 }
 
-/* Appends the line about a remote itself: its type, what an alias leads to, the service it uses */
+/* Appends the line about a remote itself: its type, what an alias leads to or crypt stores on, the service used */
 static void describe_remote(const PluginConfig* cfg, const RcloneConfigEntry* entry, const WCHAR* remote,
                             const RemoteType* known, const RcloneExecOptions* exec, WCHAR* out, size_t cap) {
-    const WCHAR* type = known->type[0] != L'\0' ? known->type : L"unknown";
+    const WCHAR* type = known->crypt ? L"crypt" : known->type[0] != L'\0' ? known->type : L"unknown";
     details_add(out, cap, L"Remote %ls, ", remote);
     if (known->alias && known->name[0] != L'\0') {
         details_add(out, cap, L"an alias of %ls, of type %ls", known->name, type);
     } else {
         details_add(out, cap, known->alias ? L"an alias of a remote of type %ls" : L"of type %ls", type);
     }
-    ServiceRead service = {known->alias ? known->name : remote, known->type, {0}};
+    if (known->crypt && known->store[0] != L'\0') {
+        details_add(out, cap, L", stored on %ls, of type %ls", known->store, known->type);
+    } else if (known->crypt) {
+        details_add(out, cap, L", stored on a remote of type %ls", known->type);
+    }
+    ServiceRead service = {known->crypt ? known->store : known->alias ? known->name : remote, known->type, {0}};
     const WCHAR* label  = service.remote[0] != L'\0' ? rclone_service_label(known->type) : NULL;
     WCHAR unused[256];
     if (label && run_with_password(cfg, entry, remote, NULL, exec, service_operation, &service, unused,
@@ -2335,7 +2390,7 @@ static DECLSPEC_NOINLINE void props_command(const PluginConfig* cfg, const Rclon
     if (config[0] != L'\0') PUT(L"--config \"%ls\" ", config);
     PUT(L"lsl \"%ls:%ls\"", remote, target);
     if (version_at[0] != L'\0') {
-        if (!b2) PUT(L" --s3-version-at %ls", version_at); /* Another type (crypt...) stores on either */
+        if (!b2) PUT(L" --s3-version-at %ls", version_at); /* Another type (combine...) stores on either */
         if (!s3) PUT(L" --b2-version-at %ls", version_at);
     } else if (folder && (s3 || b2)) {
         PUT(L"%ls", s3 ? L" --s3-versions" : L" --b2-versions");
@@ -2519,13 +2574,15 @@ static DECLSPEC_NOINLINE int show_as_of(HWND main_win, const WCHAR* remote_name,
             }
             dr->remote  = where->remote;
             dr->subpath = is_version ? file_subpath : where->subpath;
-            dr->hashes  = type_stores_hashes(pr->known.type);
+            dr->hashes  = !pr->known.crypt && type_stores_hashes(pr->known.type);
             RcloneResult details = dr->subpath ? run_with_password(&cfg, entry, where->remote, version_at, &exec,
                                                                    details_operation, dr, err_msg, _countof(err_msg))
                                                : RCLONE_ERR_INVALID_ARG;
             if (details == RCLONE_OK) {
                 details_add_utf8(d->details, cap, dr->text);
-                if (!dr->hashes) {
+                if (pr->known.crypt) {
+                    details_add(d->details, cap, L"(No hashes: a crypt remote has none.)\n");
+                } else if (!dr->hashes) {
                     details_add(d->details, cap, L"(No hashes: a remote of type %ls would compute them from the "
                                                  L"whole file.)\n", pr->known.type[0] != L'\0' ? pr->known.type : L"unknown");
                 }
@@ -3971,13 +4028,12 @@ static RcloneResult remotes_csv(const ConfigCall* call, CsvText* t) {
     static const char* const columns[] = {"name", "type", "leads to", "storage type", "provider", "path", "rclone command"};
     csv_header(t, call->cfg, columns, _countof(columns));
     for (size_t i = 0; res == RCLONE_OK && command && i < count; ++i) {
-        const RcloneRemoteInfo *end = &list[i], *alias = &list[i], *next = NULL;
+        const RcloneRemoteInfo *end = &list[i], *next = NULL;
         BOOL fly = FALSE;
         for (int depth = 0; depth < 16; ++depth) { /* To what everything is stored on in the end */
             fly = end->leads_to[0] == L':';
             next = end->behind[0] != L'\0' ? find_remote_info(list, count, end->behind) : NULL;
             if (!next) break;
-            if (alias == end && wcscmp(end->type, L"alias") == 0) alias = next;
             end = next;
         }
         WCHAR storage[RCLONE_WORD_CHARS] = {0};
@@ -3997,7 +4053,9 @@ static RcloneResult remotes_csv(const ConfigCall* call, CsvText* t) {
         WCHAR path[MAX_PATH + 2];
         _snwprintf_s(path, _countof(path), _TRUNCATE, L"%ls:", list[i].name);
         csv_field_w(t, path);
-        props_command(call->cfg, call->entry, list[i].name, alias->type, L"", 0, TRUE, L"", command, PROPS_COMMAND_CHARS);
+        RcloneStorage behind; /* Through alias and crypt only: what the options of the command apply to */
+        const WCHAR* type = rclone_storage_of(list, count, list[i].name, &behind) ? behind.type : list[i].type;
+        props_command(call->cfg, call->entry, list[i].name, type, L"", 0, TRUE, L"", command, PROPS_COMMAND_CHARS);
         csv_command(t, command);
         csv_end_record(t);
     }

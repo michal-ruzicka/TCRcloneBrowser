@@ -258,6 +258,7 @@ typedef struct {
     WCHAR type[RCLONE_WORD_CHARS];
     WCHAR leads_to[MAX_PATH]; /* The remote an alias, crypt... stores on, its "remote" setting: "<name>:<path>",
                                  "<name>:" for one with options, ":<type>:" for one defined on the fly, or a local path; "": none */
+    BOOL path_cut;            /* leads_to is without the path the setting has */
     WCHAR behind[MAX_PATH];   /* The name in leads_to, when it is one of the configuration */
     WCHAR service[RCLONE_SERVICE_CHARS]; /* As rclone_remote_service() */
 } RcloneRemoteInfo;
@@ -277,6 +278,21 @@ RcloneResult rclone_describe_remotes(
     WCHAR* out_error_msg,
     size_t err_capacity
 );
+
+/* Where a remote stores its files in the end (rclone_storage_of) */
+typedef struct {
+    WCHAR name[MAX_PATH]; /* The remote of the configuration, "": defined on the fly, or a local folder */
+    WCHAR type[RCLONE_WORD_CHARS];
+    WCHAR bucket[MAX_PATH]; /* The first component of the path there (S3, B2: the bucket); "": none, or not known */
+} RcloneStorage;
+
+/*
+ * Follows `remote` through alias and crypt remotes, of any depth, to the one they store on, among
+ * the `count` remotes of `list` (rclone_describe_remotes). Not through other types: chunker, union...
+ * do not list the versions of files as they are. A remote of another type is its own storage. FALSE
+ * when it cannot be told: a remote not in the list, a loop.
+ */
+BOOL rclone_storage_of(const RcloneRemoteInfo* list, size_t count, const WCHAR* remote, RcloneStorage* out);
 
 /*
  * Reads whether the S3 bucket `bucket` (one path component; NULL: the one the alias `remote` starts

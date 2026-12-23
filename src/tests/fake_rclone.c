@@ -405,6 +405,9 @@ int main(int argc, char** argv) {
         GetEnvironmentVariableA("FAKE_RCLONE_F_TYPE", f_type, sizeof(f_type));
         printf("[{\"name\":\"fk\",\"type\":\"%s\",\"source\":\"file\",\"description\":\"\"},", f_type);
         fflush(stdout);
+        if (GetEnvironmentVariableA("FAKE_RCLONE_F_STORE", NULL, 0) > 0) {
+            put_out("{\"name\":\"cr\",\"type\":\"crypt\",\"source\":\"file\",\"description\":\"\"},");
+        }
         put_out(
                 "{\"name\":\"My Drive\",\"type\":\"drive\",\"source\":\"file\",\"description\":\"x\"},"
                 "{\"name\":\"fromenv\",\"type\":\"local\",\"source\":\"environment\",\"description\":\"\"},"
@@ -416,6 +419,13 @@ int main(int argc, char** argv) {
         char f_type[32] = "local";
         GetEnvironmentVariableA("FAKE_RCLONE_F_TYPE", f_type, sizeof(f_type));
         if (strcmp(sub, "redacted") == 0 && !target) { /* The whole file; HUSH: what must not get out */
+            char store[128] = ""; /* What fk, or cr that fk is an alias of, stores on */
+            if (GetEnvironmentVariableA("FAKE_RCLONE_F_STORE", store, sizeof(store)) > 0) {
+                if (strcmp(store, "fail") == 0) return 1;
+                printf("[fk]\ntype = %s\nremote = %s\npassword = XXX\n\n[cr]\ntype = crypt\nremote = %s\n\n", f_type,
+                       strcmp(f_type, "alias") == 0 ? "cr:dir" : store, store);
+                fflush(stdout);
+            }
             put_out("[demo]\ntype = s3\nprovider = Ceph\naccess_key_id = XXX\nunknown = HUSH\n\n"
                     "[bucket]\ntype = alias\nremote = demo:demo-bucket\n\n"
                     "[secret]\nremote = bucket:enc\ntype = crypt\npassword = XXX\n\n"
@@ -429,6 +439,11 @@ int main(int argc, char** argv) {
         if (strcmp(sub, "redacted") != 0 || !target || after_end != 0) return 98;
         printf("[%s]\ntype = %s\nprovider = Ceph\nvendor = next\"cloud\nsecret_access_key = XXX\n"
                "### Double check the config for sensitive info before posting publicly\n", target, f_type);
+        return 0;
+    }
+    if (strcmp(cmd, "backend") == 0 && strcmp(sub, "versioning") == 0 && after_end == 0 && target &&
+        strncmp(target, "demo:", 5) == 0) { /* The remote a crypt remote stores on */
+        put_out(strcmp(target, "demo:demo-bucket") == 0 ? "Enabled\n" : "Unversioned\n");
         return 0;
     }
     if (!target || strncmp(target, "fk:", 3) != 0) {

@@ -253,9 +253,12 @@ static void test_versions(void) {
                     listing_version_of("README-v2026-12-01-120000-000", "README", &ticks) == LISTING_VERSION_OLDER &&
                     listing_version_of(".env-v2026-12-01-120000-000", ".env", &ticks) == LISTING_VERSION_OLDER,
                 "Before the last extension; without one at the end, also for a name starting with '.'");
+    EXPECT_TRUE(listing_version_of("report.docx-v2026-12-01-120000-250", "report.docx", &ticks) ==
+                        LISTING_VERSION_OLDER && ticks == ticks_of("2026-12-01T12:00:00.25Z"),
+                "Behind the extension: through crypt without encrypted names");
     static const struct { const char* name; const char* file; } other[] = {
         {"report-v2026-12-01-120000-250.docx", "other.docx"}, {"report-v2026-12-01-120000-250.doc", "report.docx"},
-        {"report.docx-v2026-12-01-120000-250", "report.docx"}, {"report-v2026-12-01-12000-250.docx", "report.docx"},
+        {"report.docx-v2026-12-01-120000-250", "report"}, {"report-v2026-12-01-12000-250.docx", "report.docx"},
         {"report-v2026-13-01-120000-250.docx", "report.docx"}, {"report-v2026-12-01-120060-250.docx", "report.docx"},
         {"Report-v2026-12-01-120000-250.docx", "report.docx"}, {"report.docx", "Report.docx"},
         {"xreport-v2026-12-01-120000-250.docx", "report.docx"}, {"-v2026-12-01-120000-250", "x"},

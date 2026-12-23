@@ -127,7 +127,9 @@ int listing_remote_name_valid(const char* name, size_t len);
  * With --s3-versions or --b2-versions rclone lists the earlier versions of "report.docx" as
  * "report-v2026-12-01-143000-500.docx": "-v" and the time the version was stored (UTC, to the
  * millisecond) before the extension (lib/version of rclone 1.75.1: the extension is what follows
- * the last '.', none for a name starting with its only '.'). Tells whether `name` (UTF-8) is
+ * the last '.', none for a name starting with its only '.'). A crypt remote with
+ * filename_encryption = off stores "report.docx.bin" and gives "report.docx-v2026-12-01-143000-500",
+ * so the end of the whole name counts too. Tells whether `name` (UTF-8) is
  * `file` or one of its earlier versions, and the version's time in FILETIME ticks (UTC). A file
  * whose own name ends that way is taken for a version, as rclone takes it.
  */

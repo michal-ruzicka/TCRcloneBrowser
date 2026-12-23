@@ -186,16 +186,27 @@ int listing_parse_remotes(const char* json, size_t len, void (*proc)(void* ctx, 
 /* "-v2006-01-02-150405-000": rclone's version suffix (lib/version, '.' before the milliseconds made '-') */
 #define VERSION_SUFFIX_LEN 23
 
+/* The suffix at the end of the first `len` bytes of `name`, or NULL */
+static const char* version_suffix(const char* name, size_t len) {
+    static const char pattern[] = "-vdddd-dd-dd-dddddd-ddd";
+    if (len < VERSION_SUFFIX_LEN) return NULL;
+    const char* v = name + len - VERSION_SUFFIX_LEN;
+    for (size_t i = 0; i < VERSION_SUFFIX_LEN; ++i) {
+        if (pattern[i] == 'd' ? !(v[i] >= '0' && v[i] <= '9') : v[i] != pattern[i]) return NULL;
+    }
+    return v;
+}
+
 int listing_version_split(const char* name, char* base, size_t cap, uint64_t* ticks) {
     if (!name || !base || cap == 0 || !ticks) return LISTING_VERSION_NONE;
     *ticks          = 0;
     size_t len      = strlen(name);
     const char* dot = strrchr(name, '.');
     size_t base_len = dot && dot != name ? (size_t)(dot - name) : len; /* ".file" is all base */
-    const char* v   = base_len >= VERSION_SUFFIX_LEN ? name + base_len - VERSION_SUFFIX_LEN : NULL;
-    static const char pattern[] = "-vdddd-dd-dd-dddddd-ddd";
-    for (size_t i = 0; v && i < VERSION_SUFFIX_LEN; ++i) {
-        if (pattern[i] == 'd' ? !(v[i] >= '0' && v[i] <= '9') : v[i] != pattern[i]) v = NULL;
+    const char* v   = version_suffix(name, base_len);
+    if (!v && base_len < len) { /* Behind the extension: crypt took away the one after it (".bin") */
+        v = version_suffix(name, len);
+        if (v) base_len = len;
     }
     Timestamp t = {0}; /* MSVC does not see that a NULL `v` returns first (C4701) */
     if (v) {

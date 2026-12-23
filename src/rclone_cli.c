@@ -2002,6 +2002,7 @@ static void describe_target(const char* value, size_t len, RcloneRemoteInfo* r) 
         WCHAR type[RCLONE_WORD_CHARS];
         if (copy_word(value + 1, end - 1, is_type_char, type)) {
             _snwprintf_s(r->leads_to, _countof(r->leads_to), _TRUNCATE, L":%ls:", type);
+            r->path_cut = TRUE;
         }
         return;
     }
@@ -2017,11 +2018,15 @@ static void describe_target(const char* value, size_t len, RcloneRemoteInfo* r) 
     size_t shown = value[name] == ':' ? len : name; /* With options only the name */
     if (shown + 2 > sizeof(text)) shown = name;
     memcpy(text, value, shown);
-    if (shown == name) text[shown++] = ':';
+    if (shown == name) {
+        text[shown++] = ':';
+        r->path_cut = TRUE;
+    }
     text[shown] = '\0';
     if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, r->leads_to, MAX_PATH) <= 0) {
         text[name]     = ':';
         text[name + 1] = '\0';
+        r->path_cut    = TRUE;
         if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, r->leads_to, MAX_PATH) <= 0) {
             r->leads_to[0] = L'\0';
         }
@@ -2099,6 +2104,44 @@ RcloneResult rclone_describe_remotes(
     *out       = st.items;
     *out_count = st.count;
     return RCLONE_OK;
+}
+
+BOOL rclone_storage_of(const RcloneRemoteInfo* list, size_t count, const WCHAR* remote, RcloneStorage* out) {
+    memset(out, 0, sizeof(*out));
+    BOOL cut = FALSE;
+    for (size_t steps = 0; steps <= count; ++steps) { /* More steps than remotes: a loop */
+        const RcloneRemoteInfo* r = NULL;
+        for (size_t i = 0; i < count && !r; ++i) {
+            if (wcscmp(list[i].name, remote) == 0) r = &list[i];
+        }
+        if (!r) break;
+        if (wcscmp(r->type, L"alias") != 0 && wcscmp(r->type, L"crypt") != 0) {
+            wcscpy_s(out->name, _countof(out->name), r->name);
+            wcscpy_s(out->type, _countof(out->type), r->type);
+            if (cut) out->bucket[0] = L'\0';
+            return out->type[0] != L'\0';
+        }
+        if (r->behind[0] == L'\0') {
+            out->bucket[0] = L'\0';
+            if (r->leads_to[0] == L':') { /* On the fly: ":<type>:" */
+                wcsncpy_s(out->type, _countof(out->type), r->leads_to + 1, _TRUNCATE);
+                out->type[wcscspn(out->type, L":")] = L'\0';
+            } else if (r->leads_to[0] != L'\0') {
+                wcscpy_s(out->type, _countof(out->type), L"local");
+            }
+            return out->type[0] != L'\0';
+        }
+        /* The path of a later remote comes before those of the ones that lead to it */
+        const WCHAR* path = wcschr(r->leads_to, L':');
+        if (path) path += 1 + wcsspn(path + 1, L"/");
+        size_t len = path ? wcscspn(path, L"/") : 0;
+        cut        = r->path_cut || (cut && len == 0);
+        if (wcscmp(r->type, L"crypt") == 0) out->bucket[0] = L'\0'; /* The path in it is encrypted below */
+        if (len > 0) wcsncpy_s(out->bucket, _countof(out->bucket), path, len);
+        remote = r->behind;
+    }
+    memset(out, 0, sizeof(*out));
+    return FALSE;
 }
 
 RcloneResult rclone_remote_service(

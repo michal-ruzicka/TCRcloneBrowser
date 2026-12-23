@@ -276,10 +276,11 @@ then local time by Windows' rules.
   at the root of a remote are always all shown.
 - Browse, view (`F3`) and copy (`F5`) there as anywhere else; rclone itself
   refuses to change anything in this mode.
-- Offered by default for remotes of type `s3` and `b2`, and for an `alias`
-  that leads to one (rclone tells: `rclone backend features`). `VersionAt=` in
-  `[Config: <alias>]` names the remotes instead, of any type (a `crypt` remote
-  over S3), or `no` for none (see [Configuration](#configuration)).
+- Offered by default for remotes of type `s3` and `b2`, for an `alias`
+  that leads to one (rclone tells: `rclone backend features`), and for a
+  [`crypt` remote that stores on one](#encrypted-remotes-crypt-over-s3-or-b2).
+  `VersionAt=` in `[Config: <alias>]` names the remotes instead, of any type, or `no` for none
+  (see [Configuration](#configuration)).
 - Total Commander does not let a plugin change the panel's folder from
   *Properties*, so `Go to folder` uses the message other tools change its
   folders with (`WM_COPYDATA` with the `CD` command), as TCResticBrowser
@@ -290,6 +291,44 @@ then local time by Windows' rules.
 more argument. The plugin builds this command line from fixed text and the
 bucket's name, quoted as one argument after `--`, and nothing else; the
 tests check that no argument ever follows it.
+
+#### Encrypted Remotes (`crypt`) over S3 or B2
+
+A `crypt` remote encrypts the names and contents of files and stores them on
+another remote, for example in a bucket (`rclone.conf`, passwords as
+`rclone config` writes them):
+
+```ini
+[s3_demo]
+type = s3
+provider = AWS
+access_key_id = ...
+secret_access_key = ...
+region = eu-central-1
+
+[s3_demo_crypt]
+type = crypt
+remote = s3_demo:demo-bucket/encrypted
+password = ...
+password2 = ...
+```
+
+`s3_demo_crypt` then works like `s3_demo`, with names and contents decrypted:
+an earlier time, `File versions` and `Deleted files`, without any setting of
+the plugin. It also works through an `alias` on either side, and with
+encrypted, obfuscated or plain names (`filename_encryption`). The plugin finds
+out what the remote stores on from the settings of the remotes (`rclone config
+redacted`), of which it keeps only their types, providers and what they lead to.
+
+- Whether the bucket has versioning is read from the remote underneath
+  (`s3_demo:demo-bucket`). When `remote =` names no bucket, or is a connection
+  string (`s3_demo,option=value:`), the dialog says that it cannot tell. In a
+  bucket without versioning, an earlier time then shows what is there now,
+  less what was added since.
+- Other remotes that store on another one (`chunker`, `combine`, `union`...)
+  are not followed. [`VersionAt`](#configuration) can name them for an earlier
+  time; the versions of their files are not listed. It replaces the automatic
+  choice, so name the others you use too: `VersionAt=s3_*, my_union`.
 
 #### The Versions of a File
 
@@ -328,9 +367,8 @@ latest report.docx                             5 120   20.12.2026 10:30
 - rclone lists every version of every file in that folder to find them,
   which on a folder with many files and versions takes a while; the result
   is kept like a folder's listing (`ListingCacheSeconds`).
-- Only for remotes of type `s3` and `b2` that `VersionAt` offers: through
-  `crypt`, rclone cannot decrypt the names it gives versions. Elsewhere a
-  file's path stays a file.
+- Only for remotes of type `s3` and `b2`, and `alias` and `crypt` remotes over
+  one, that `VersionAt` offers. Elsewhere a file's path stays a file.
 - rclone lists S3's deletion markers (`--s3-version-deleted`) as empty
   versions. To tell them from a version that is empty, the plugin lists the
   folder twice, without and with them: what only the second listing has is
@@ -537,7 +575,8 @@ those stay in rclone's own configuration files.
   name; give one configuration file a second alias to browse it both ways.
   `VersionAt=<remotes>` (patterns, `yes` or `no`) names the remotes
   `Alt+Enter` offers to show [as of an earlier time](#earlier-versions-altenter);
-  without it, those of type `s3` and `b2`.
+  without it, those of type `s3` and `b2` and `alias` and `crypt`
+  remotes over one.
   These settings switch a fixed list of rclone options; free-form options
   are not accepted.
 - **`RclonePath`**: which `rclone.exe` to use; without it, the one next to
@@ -592,9 +631,8 @@ The sample file explains every setting in detail.
   S3/B2 options that list versions or show a time), `cat`, `size`, `about`,
   `backend features` (what an alias leads to), `config redacted` (the
   settings with the secrets masked, of which only the type, the provider or
-  vendor and the remote an alias leads to are used) and `backend versioning` with
-  nothing after the bucket. Each command line
-  is built from fixed text in one place (`rclone_cli.c`); the settings
+  vendor and the remote an alias or `crypt` leads to are used) and `backend versioning`
+  with nothing after the bucket. Each command line is built from fixed text in one place (`rclone_cli.c`); the settings
   only switch a fixed list of options and never add one of their own.
 - rclone runs hidden, in a job object that ends it and everything it started
   when the plugin stops it or Total Commander exits; what it leaves running
