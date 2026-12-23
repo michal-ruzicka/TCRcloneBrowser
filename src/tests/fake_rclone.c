@@ -315,6 +315,11 @@ static int list_below(const char* mode, BOOL versions) {
                          : "[\n]\n");
         return 0;
     }
+    if (strcmp(mode, "clash") == 0) {
+        put_out("[\n" ITEM("both/y-v2026-11-01-080000-000.txt", "y-v2026-11-01-080000-000.txt", "7", "", "false") ",\n"
+                ITEM("gone/y-v2026-11-01-080000-000.txt", "y-v2026-11-01-080000-000.txt", "7", "", "false") "\n]\n");
+        return 0;
+    }
     if (strncmp(mode, "folders", 7) == 0) {
         put_out("[\n" ITEM("empty", "empty", "3", "", "false") ",\n");
         if (versions) {
@@ -354,14 +359,19 @@ int main(int argc, char** argv) {
     BOOL versions          = FALSE;
     BOOL version_deleted   = FALSE;
     BOOL recurse           = FALSE;
+    const char* include    = NULL;
+    BOOL max_depth         = FALSE;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--s3-version-at") == 0 && i + 1 < argc) version_at = argv[i + 1];
         if (strcmp(argv[i], "--s3-versions") == 0) versions = TRUE;
         if (strcmp(argv[i], "--s3-version-deleted") == 0) version_deleted = TRUE;
+        if (strcmp(argv[i], "--include") == 0 && i + 1 < argc) include = argv[i + 1];
+        if (strcmp(argv[i], "--max-depth") == 0) max_depth = TRUE;
         if (strcmp(argv[i], "--metadata") == 0) g_metadata = TRUE;
         if (strcmp(argv[i], "--hash") == 0) g_hash = TRUE;
         if (strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "--contimeout") == 0 ||
             strcmp(argv[i], "--low-level-retries") == 0 || strcmp(argv[i], "--drive-export-formats") == 0 ||
+            strcmp(argv[i], "--include") == 0 || strcmp(argv[i], "--max-depth") == 0 ||
             strcmp(argv[i], "--s3-version-at") == 0 || strcmp(argv[i], "--b2-version-at") == 0) {
             i++;
         } else if (strcmp(argv[i], "--") == 0) {
@@ -488,13 +498,71 @@ int main(int argc, char** argv) {
         log_json("critical", "Failed to create file system: s3: can't use --s3-versions and --s3-version-at at the same time");
         return 1;
     }
+    if (recurse && include) { /* A folder beside a file of its name, read through the one above */
+        put_out("[\n");
+        if (strcmp(mode, "clash") == 0 && strcmp(include, "/both/**") == 0) {
+            put_out(ITEM("both", "both", "-1", "2026-12-20T09:30:00Z", "true") ",\n"
+                    ITEM("both/sub", "sub", "-1", "2026-12-20T09:30:00Z", "true") ",\n");
+            if (versions) {
+                put_out(ITEM("both/y-v2026-11-01-080000-000.txt", "y-v2026-11-01-080000-000.txt", "7",
+                             "2026-11-01T08:00:00Z", "false") ",\n");
+            }
+            if (versions && !max_depth) {
+                put_out(ITEM("both/sub/q-v2026-11-01-080000-000.txt", "q-v2026-11-01-080000-000.txt", "7",
+                             "2026-11-01T08:00:00Z", "false") ",\n");
+            }
+            put_out(ITEM("both/latest both", "latest both", "4", "2026-12-20T09:30:00Z", "false") "\n");
+        }
+        if (strcmp(mode, "clash") == 0 && strcmp(include, "/[x]/**") == 0) return 1; /* Not escaped */
+        if (strcmp(mode, "clash") == 0 && strcmp(include, "/\\[x\\]/**") == 0) {
+            put_out(ITEM("[x]/in.txt", "in.txt", "4", "2026-12-20T09:30:00Z", "false") "\n");
+        }
+        put_out("]\n");
+        return 0;
+    }
+    if (recurse && strcmp(mode, "clash/both") == 0) {
+        put_out("[\n" ITEM("both", "both", "3", "2026-12-20T09:30:00Z", "false") "\n]\n");
+        return 0;
+    }
     if (recurse) return list_below(mode, versions);
+    if (strcmp(cmd, "lsjson") == 0 && (strcmp(mode, "clash/both") == 0 || strcmp(mode, "clash/[x]") == 0)) {
+        const char* name = mode + 6;
+        if (!stat) put_out("[\n");
+        printf(ITEM("%s", "%s", "3", "2026-12-20T09:30:00Z", "false") "\n", name, name);
+        fflush(stdout);
+        if (!stat) put_out("]\n");
+        return 0;
+    }
+    if (stat && strcmp(mode, "clash/both/latest both") == 0) {
+        put_out(ITEM("latest both", "latest both", "4", "2026-12-20T09:30:00Z", "false") "\n");
+        return 0;
+    }
+    if (strcmp(cmd, "cat") == 0 && strncmp(mode, "clash/both", 10) == 0) {
+        put_out(strcmp(mode, "clash/both") == 0 ? "abc" : "real");
+        return 0;
+    }
     if (strncmp(mode, "folders", 7) == 0 && strcmp(cmd, "lsjson") == 0 && !stat) {
         put_out("[\n" ITEM("empty", "empty", "-1", "2026-12-20T09:30:00Z", "true") ",\n"
                 ITEM("gone", "gone", "-1", "2026-12-20T09:30:00Z", "true") ",\n"
                 ITEM("live", "live", "-1", "2026-12-20T09:30:00Z", "true") ",\n"
                 ITEM("marked", "marked", "-1", "2026-12-20T09:30:00Z", "true") ",\n"
                 ITEM("empty", "empty", "3", "2026-12-20T09:30:00Z", "false") "\n]\n");
+        return 0;
+    }
+    /* Files beside folders of the same names: "both" is there now, "gone" is deleted */
+    if (strcmp(mode, "clash") == 0 && strcmp(cmd, "lsjson") == 0 && !stat) {
+        put_out("[\n" ITEM("both", "both", "-1", "2026-12-20T09:30:00Z", "true") ",\n"
+                ITEM("gone", "gone", "-1", "2026-12-20T09:30:00Z", "true") ",\n");
+        if (versions) {
+            put_out(ITEM("both-v2026-11-01-080000-000", "both-v2026-11-01-080000-000", "7", "2026-11-01T08:00:00Z", "false") ",\n"
+                    ITEM("gone-v2026-11-01-080000-000", "gone-v2026-11-01-080000-000", "7", "2026-11-01T08:00:00Z", "false") ",\n");
+        }
+        put_out(ITEM("both", "both", "3", "2026-12-20T09:30:00Z", "false") "\n]\n");
+        return 0;
+    }
+    if (strcmp(mode, "clash/gone") == 0 && strcmp(cmd, "lsjson") == 0 && !stat) {
+        put_out("[\n" ITEM("y-v2026-11-01-080000-000.txt", "y-v2026-11-01-080000-000.txt", "7", "2026-11-01T08:00:00Z",
+                           "false") "\n]\n");
         return 0;
     }
     if (strcmp(mode, "vers") == 0 && strcmp(cmd, "lsjson") == 0 && !stat) {
@@ -525,7 +593,8 @@ int main(int argc, char** argv) {
         put_out(ITEM("other.txt", "other.txt", "2", "2026-12-20T09:30:00Z", "false") "\n]\n");
         return 0;
     }
-    if (strcmp(mode, "vers/gone.txt") == 0 && strcmp(cmd, "lsjson") == 0 && !stat) {
+    if ((strcmp(mode, "vers/gone.txt") == 0 && strcmp(cmd, "lsjson") == 0 && !stat) ||
+        (stat && strncmp(mode, "vers/report.docx/", 17) == 0)) {
         log_json("error", "error listing: directory not found");
         return 3;
     }
@@ -541,6 +610,10 @@ int main(int argc, char** argv) {
     }
     if (strcmp(mode, "vers/report.docx") == 0 && strcmp(cmd, "cat") == 0) {
         put_out(version_at ? version_at : "now");
+        return 0;
+    }
+    if (strcmp(mode, "folders/empty") == 0 && strcmp(cmd, "cat") == 0) { /* The file beside the folder */
+        put_out("abc");
         return 0;
     }
     int rc = run_mode(cmd, stat, mode);

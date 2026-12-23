@@ -145,6 +145,15 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   versioning` must run on the remote underneath. rclone decrypts versioned
   names; with `filename_encryption = off` the suffix comes behind the
   extension (`a.txt-v...`, `listing_version_split`).
+- **A file and a folder of one name** (S3: `a.txt` and `a.txt/x`): both are
+  listed, the folder first, but rclone given the path takes the file.
+  `listing_cache_find` takes the file for copying and properties, the folder
+  for entering. The folder is read through the one above, `lsjson -R
+  --max-depth 2 --include "/a.txt/**"` (`lsjson_arguments`), once the path
+  turned out to list only a file of its own name. `<file>\` is then that
+  folder, so the versions are shown in `[versions]` only, where the file
+  wins; a stored file named like a version (`a.txt/latest a.txt`, an
+  uploaded folder of versions) is a file of its own (`real_file_operation`).
 - **Empty folders**: rclone filters files by version-at but not folders (S3
   `CommonPrefixes`, any version below counts), so `drop_empty_folders`
   removes those without a hit in one `lsjson -R --no-modtime` of the folder

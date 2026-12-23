@@ -268,6 +268,23 @@ static void test_versions(void) {
     }
 }
 
+/* The paths of a folder read through the one above */
+static void test_entry_below(void) {
+    static ListingEntry e;
+    memset(&e, 0, sizeof(e));
+    snprintf(e.path, sizeof(e.path), "%s", "a.txt/sub/b.txt");
+    snprintf(e.first, sizeof(e.first), "%s", "a.txt");
+    e.nested = 1;
+    EXPECT_TRUE(!listing_entry_below(&e, "a") && !listing_entry_below(&e, "") && strcmp(e.path, "a.txt/sub/b.txt") == 0,
+                "Not in another folder");
+    EXPECT_TRUE(listing_entry_below(&e, "a.txt") && strcmp(e.path, "sub/b.txt") == 0 && strcmp(e.first, "sub") == 0 &&
+                    e.nested,
+                "Made relative to the folder");
+    EXPECT_TRUE(listing_entry_below(&e, "sub") && strcmp(e.path, "b.txt") == 0 && strcmp(e.first, "b.txt") == 0 &&
+                    !e.nested && !listing_entry_below(&e, "b.txt"),
+                "...down to a file, which is no folder");
+}
+
 static void test_version_split(void) {
     char base[64];
     uint64_t ticks = 1;
@@ -477,6 +494,7 @@ int main(void) {
     test_labels();
     test_versions();
     test_version_split();
+    test_entry_below();
     test_details();
     test_size_about();
     test_entries();

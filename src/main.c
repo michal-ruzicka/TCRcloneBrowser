@@ -436,6 +436,12 @@ static void release_password_session(BOOL process_exit) {
 #define LISTING_CACHE_FOLDERS     16
 #define LISTING_CACHE_MAX_ENTRIES 20000u /* A larger folder is not cached */
 
+/*
+ * In dwReserved1 (which Total Commander does not use) of a file that "<remote> [versions]" shows as
+ * a folder: tells it from a folder of the remote
+ */
+#define HISTORY_FILE_MARK 0x53524556u
+
 typedef struct {
     WCHAR* folder;           /* Heap: "\<alias>\<remote>[\...]", as Total Commander names it */
     WCHAR* config_path;      /* Heap: the alias's configuration file when it was read ("" for rclone's own) */
@@ -558,10 +564,12 @@ static void listing_cache_put(const WCHAR* folder, const WCHAR* config_path, con
 /*
  * The entry `name` of the cached listing of `folder` into *out, while the listing is fresh, and
  * (`versions` non-NULL) whether that is the folder of a file's versions. Names and folders compare
- * exactly: on most remotes "a.txt" and "A.txt" are two files.
+ * exactly: on most remotes "a.txt" and "A.txt" are two files. S3 and the like may also hold both a
+ * file "a.txt" and files below "a.txt/": of those two entries it is the folder when `want_folder`,
+ * else the file, as rclone given that path takes it.
  */
-static BOOL listing_cache_find(const WCHAR* folder, const WCHAR* config_path, const WCHAR* name, WIN32_FIND_DATAW* out,
-                               BOOL* versions) {
+static BOOL listing_cache_find(const WCHAR* folder, const WCHAR* config_path, const WCHAR* name, BOOL want_folder,
+                               WIN32_FIND_DATAW* out, BOOL* versions) {
     BOOL found = FALSE;
     AcquireSRWLockShared(&g_ListingLock);
     ULONGLONG now = GetTickCount64();
@@ -569,13 +577,19 @@ static BOOL listing_cache_find(const WCHAR* folder, const WCHAR* config_path, co
         const CachedFolder* f = &g_ListingCache[i];
         if (!f->folder || wcscmp(f->folder, folder) != 0 || now - f->listed_at >= g_ListingCacheMs) continue;
         if (wcscmp(f->config_path, config_path) != 0) break;
-        for (size_t k = 0; k < f->count; ++k) {
-            if (wcscmp(f->items[k].cFileName, name) == 0) {
-                *out  = f->items[k];
-                found = TRUE;
-                if (versions) *versions = f->versions;
-                break;
-            }
+        const WIN32_FIND_DATAW* item = NULL;
+        BOOL wanted                  = FALSE;
+        for (size_t k = 0; k < f->count && !wanted; ++k) {
+            if (wcscmp(f->items[k].cFileName, name) != 0) continue;
+            BOOL is_folder = (f->items[k].dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                             f->items[k].dwReserved1 != HISTORY_FILE_MARK;
+            wanted = is_folder == (want_folder != FALSE);
+            if (!item || wanted) item = &f->items[k];
+        }
+        if (item) {
+            *out  = *item;
+            found = TRUE;
+            if (versions) *versions = f->versions;
         }
         break; /* A folder is cached once */
     }
@@ -899,11 +913,9 @@ typedef struct {
 #define DELETED_LABEL L"deleted"
 /*
  * "<remote> [versions]": the remote's folders with only the files that have earlier versions, also
- * deleted ones: each shown as a folder, the folder of its versions, and marked in dwReserved1 (which
- * Total Commander does not use) so that the plugin tells it from a folder of the remote
+ * deleted ones: each shown as a folder, the folder of its versions, and marked (HISTORY_FILE_MARK)
  */
 #define HISTORY_LABEL L"versions"
-#define HISTORY_FILE_MARK 0x53524556u
 /*
  * The files the plugin makes itself, marked likewise in the cached listing: in a folder of
  * "<remote> [versions]" every version of its files, in one of "<remote> [deleted]" its deleted files,
@@ -1083,7 +1095,7 @@ static void version_name_of(const WCHAR* path, const WCHAR* config_path, Version
     v->parent_path = split_last(v->file_path, &file);
     if (!v->parent_path) return;
     v->candidate = version_item(v->name, wcslen(v->name), file, wcslen(file), &v->ticks, &v->marker);
-    v->listed    = listing_cache_find(v->file_path, config_path, v->name, &v->item, &v->in_versions);
+    v->listed    = listing_cache_find(v->file_path, config_path, v->name, FALSE, &v->item, &v->in_versions);
 }
 
 /* Copies the next component of *p (skipping separators) into out; FALSE when there is none or it is too long */
@@ -2220,6 +2232,26 @@ static BOOL type_stores_hashes(const WCHAR* type) {
     return FALSE;
 }
 
+/*
+ * Whether `where`, named like a version of the file its folder is named after but not listed
+ * lately, is a file by itself: one stored in a folder beside that file ("a.txt/latest a.txt", as
+ * after a copied folder of versions was uploaded)
+ */
+typedef struct {
+    const WfxParsedPath* where;
+    BOOL found;
+} RealFileContext;
+
+static RcloneResult real_file_operation(const ConfigCall* call, void* ctx_ptr) {
+    RealFileContext* ctx  = (RealFileContext*)ctx_ptr;
+    WIN32_FIND_DATAW item = {0};
+    RcloneResult res = rclone_stat(call->cfg->rclone_path, call->access, ctx->where->remote, ctx->where->subpath,
+                                   call->exec, &item, call->err, call->err_cap);
+    ctx->found       = res == RCLONE_OK && (item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    if (res == RCLONE_ERR_PASSWORD_NEEDED || res == RCLONE_ERR_WRONG_PASSWORD || res == RCLONE_ERR_CANCELLED) return res;
+    return RCLONE_OK; /* Not there: a version, or what the copy itself reports */
+}
+
 /* What details_operation() reads: `rclone lsjson --stat --metadata` of one path */
 typedef struct {
     const WCHAR* remote;
@@ -2464,6 +2496,19 @@ static DECLSPEC_NOINLINE int show_as_of(HWND main_win, const WCHAR* remote_name,
     size_t path_len = rest_len; /* The whole path below the remote */
     VersionName version;
     version_name_of(remote_name, entry->path, &version);
+    RcloneExecOptions exec;
+    memset(&exec, 0, sizeof(exec));
+    WfxCancelContext cancel_ctx = {remote_name, entry->alias};
+    exec.timeout_ms             = WFX_RCLONE_TIMEOUT_MS;
+    exec.cancel_proc            = wfx_cancel_callback;
+    exec.cancel_ctx             = &cancel_ctx;
+    if (version.candidate && !version.listed && !where->history) { /* As FsGetFileW */
+        RealFileContext real = {where, FALSE};
+        WCHAR unused[256];
+        run_with_password(&cfg, entry, where->remote, where->version_at, &exec, real_file_operation, &real, unused,
+                          _countof(unused));
+        if (real.found) version.candidate = FALSE;
+    }
     BOOL is_version = rest_len > 0 && version.candidate && (!version.listed || version.in_versions);
     BOOL folder     = rest_len == 0;
     BOOL known      = folder || is_version;
@@ -2484,12 +2529,6 @@ static DECLSPEC_NOINLINE int show_as_of(HWND main_win, const WCHAR* remote_name,
     size_t bucket_len      = wcscspn(sub, L"\\");
     if (rest_len > 0 && bucket_len < MAX_PATH) wmemcpy(bucket, sub, bucket_len);
 
-    RcloneExecOptions exec;
-    memset(&exec, 0, sizeof(exec));
-    WfxCancelContext cancel_ctx = {remote_name, entry->alias};
-    exec.timeout_ms             = WFX_RCLONE_TIMEOUT_MS;
-    exec.cancel_proc            = wfx_cancel_callback;
-    exec.cancel_ctx             = &cancel_ctx;
     pr->bucket                  = bucket[0] != L'\0' ? bucket : NULL;
     pr->details                 = TRUE;
     pr->alias_versioning        = TRUE;
@@ -2634,7 +2673,15 @@ static DECLSPEC_NOINLINE int show_as_of(HWND main_win, const WCHAR* remote_name,
         format_label(ticks, offset, TIMESTAMP_LABEL_TYPED, d->initial, _countof(d->initial));
         _snwprintf_s(d->prefix, _countof(d->prefix), _TRUNCATE, L"\\\\\\%ls\\%ls\\%ls", cfg.root_name, entry->alias,
                      where->remote);
-        if (is_file && versions_listed) {
+        WIN32_FIND_DATAW beside = {0};
+        BOOL beside_folder      = !version.file_path || !version.listed ||
+                             (listing_cache_find(version.file_path, entry->path, version.name, TRUE, &beside, NULL) &&
+                              (beside.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+        if (is_file && versions_listed && !where->deleted && !where->history && beside_folder) {
+            /* "<file>\\" is, or may be, a folder of that name: there only the versions are shown */
+            _snwprintf_s(d->versions, _countof(d->versions), _TRUNCATE, L"%ls [%ls]\\%.*ls\\", d->prefix, HISTORY_LABEL,
+                         (int)path_len, sub);
+        } else if (is_file && versions_listed) {
             _snwprintf_s(d->versions, _countof(d->versions), _TRUNCATE, L"\\\\\\%ls\\%ls\\%ls\\%.*ls\\", cfg.root_name,
                          entry->alias, where->deleted ? where->remote : where->remote_folder, (int)path_len, sub);
         } else if (folder && versions_listed && !where->history) {
@@ -3144,8 +3191,15 @@ static RcloneResult list_operation(const ConfigCall* call, void* ctx_ptr) {
         res = rclone_stat(call->cfg->rclone_path, call->access, ctx->where->remote, ctx->where->subpath, call->exec,
                           &self, call->err, call->err_cap);
         if (res == RCLONE_OK && (self.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-            res             = RCLONE_ERR_PATH_NOT_FOUND;
-            ctx->names_file = TRUE;
+            /* Unless there is a folder of that name too (S3): then it is what was entered */
+            free(ctx->items);
+            res = rclone_list_folder_beside_file(call->cfg->rclone_path, call->access, ctx->where->remote,
+                                                 ctx->where->subpath, call->exec, &ctx->items, &ctx->count, call->err,
+                                                 call->err_cap);
+            if (res == RCLONE_OK && ctx->count == 0) {
+                res             = RCLONE_ERR_PATH_NOT_FOUND;
+                ctx->names_file = TRUE;
+            }
         }
         if (res != RCLONE_OK) {
             free(ctx->items);
@@ -3338,8 +3392,9 @@ static RcloneResult deleted_operation(const ConfigCall* call, void* ctx_ptr) {
 /*
  * The folder `where->subpath` of "<remote> [versions]" (a DeletedContext, `with_deleted` unused):
  * the folders that hold a file with earlier versions, and such files, each as a marked folder
- * (HISTORY_FILE_MARK) dated as its newest version. A file named like a folder next to it (S3 allows
- * that) is left out: Total Commander could not tell them apart.
+ * (HISTORY_FILE_MARK) dated as its newest version. Of a file and a folder of one name (S3 allows
+ * that) only one is shown, as Total Commander could not tell them apart: the file when it is there
+ * now with earlier versions, else the folder.
  */
 static RcloneResult history_operation(const ConfigCall* call, void* ctx_ptr) {
     DeletedContext* ctx = (DeletedContext*)ctx_ptr;
@@ -3367,6 +3422,15 @@ static RcloneResult history_operation(const ConfigCall* call, void* ctx_ptr) {
         }
         if (!dir && (!earlier || (ctx->count > 0 && wcscmp(ctx->items[ctx->count - 1].cFileName,
                                                            list[i].find.cFileName) == 0))) {
+            continue;
+        }
+        if (dir && end + 1 < count && list[end].ticks == 0 && list[end + 1].ticks != 0 &&
+            wcscmp(list[end].find.cFileName, list[i].find.cFileName) == 0 &&
+            wcscmp(list[end + 1].find.cFileName, list[i].find.cFileName) == 0 &&
+            (list[end].find.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            conn_log(FALSE, call->entry->alias, L"%ls:%ls: '%ls' is a file and a folder; its versions are listed, not "
+                                                L"those of the files in the folder",
+                     ctx->where->remote, ctx->where->subpath, list[i].find.cFileName);
             continue;
         }
         WIN32_FIND_DATAW* item = &ctx->items[ctx->count++];
@@ -3477,7 +3541,7 @@ HANDLE __stdcall FsFindFirstW(WCHAR* Path, WIN32_FIND_DATAW* FindData) {
         WCHAR* parent         = split_last(Path, &file);
         WIN32_FIND_DATAW item = {0};
         BOOL in_versions      = FALSE;
-        listed     = parent && listing_cache_find(parent, entry->path, file, &item, &in_versions) && !in_versions;
+        listed     = parent && listing_cache_find(parent, entry->path, file, TRUE, &item, &in_versions) && !in_versions;
         names_file = listed && item.dwReserved1 != MADE_FILE_MARK && ((item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
                                 (where.history && item.dwReserved1 == HISTORY_FILE_MARK));
         free(parent);
@@ -4149,6 +4213,13 @@ int __stdcall FsGetFileW(WCHAR* RemoteName, WCHAR* LocalName, int CopyFlags, Rem
         BOOL offered = FALSE; /* A version's name copies a version only where versions are listed */
         res = versions_offered(&cfg, entry, where.remote, &exec, &offered, NULL, err_msg, _countof(err_msg));
         version.candidate = offered;
+    }
+    if (res == RCLONE_OK && version.candidate && !version.listed && !where.history) {
+        /* In a folder beside the file ("a.txt/latest a.txt") it is a file of its own */
+        RealFileContext real = {&where, FALSE};
+        res = run_with_password(&cfg, entry, where.remote, where.version_at, &exec, real_file_operation, &real, err_msg,
+                                _countof(err_msg));
+        if (real.found) version.candidate = FALSE;
     }
     if (res == RCLONE_OK && version.candidate && version.marker && !version.listed) {
         /* Not listed lately: listed now, as a file of such a name must not be taken for a marker */

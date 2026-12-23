@@ -78,6 +78,8 @@ ListingStatus listing_parse_item(const char* json, size_t len, ListingItem* out)
     }
     memcpy(out->name, name_text, name_len + 1);
     out->is_dir = is_dir->type == JSON_TRUE;
+    const char* path = json_string(json_object_get(root, "Path"));
+    out->nested      = path && strchr(path, '/') != NULL;
 
     unsigned long long size = 0;
     out->size = json_u64(json_object_get(root, "Size"), &size) ? (uint64_t)size : LISTING_SIZE_UNKNOWN;
@@ -228,6 +230,21 @@ int listing_version_split(const char* name, char* base, size_t cap, uint64_t* ti
     base[head + ext_len] = '\0';
     *ticks               = t.utc_ticks;
     return LISTING_VERSION_OLDER;
+}
+
+int listing_entry_below(ListingEntry* e, const char* folder) {
+    size_t len = strlen(folder);
+    if (!e->nested || len == 0 || strcmp(e->first, folder) != 0) return 0;
+    size_t rest = strlen(e->path) - len; /* With the '/' and the terminator */
+    memmove(e->path, e->path + len + 1, rest);
+    size_t first_len = strcspn(e->path, "/");
+    e->nested        = e->path[first_len] == '/';
+    e->first[0]      = '\0';
+    if (first_len < sizeof(e->first)) {
+        memcpy(e->first, e->path, first_len);
+        e->first[first_len] = '\0';
+    }
+    return 1;
 }
 
 int listing_entry_deleted(const ListingEntry* e, char* latest) {

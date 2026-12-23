@@ -6,10 +6,11 @@
 /*
  * Runs rclone.exe for the plugin: the only code that starts it. Every command is one of a fixed
  * set that reads and never writes a remote (rclone_read_version, rclone_list_remotes,
- * rclone_remote_type, rclone_list_folder, rclone_list_versions, rclone_stat, rclone_stat_details,
- * rclone_folders_holding, rclone_size, rclone_about, rclone_alias_target, rclone_remote_service,
- * rclone_describe_remotes, rclone_bucket_versioning, rclone_copy_file); no function takes rclone
- * arguments from its caller, so nothing in the plugin can make rclone change a remote.
+ * rclone_remote_type, rclone_list_folder, rclone_list_folder_beside_file, rclone_list_versions,
+ * rclone_stat, rclone_stat_details, rclone_folders_holding, rclone_size, rclone_about,
+ * rclone_alias_target, rclone_remote_service, rclone_describe_remotes, rclone_bucket_versioning,
+ * rclone_copy_file); no function takes rclone arguments from its caller, so nothing in the plugin
+ * can make rclone change a remote.
  */
 
 typedef enum {
@@ -374,6 +375,24 @@ RcloneResult rclone_list_versions(
  * free(). Note that rclone lists a file given as `subpath` as a folder holding only itself.
  */
 RcloneResult rclone_list_folder(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const WCHAR* remote,
+    const WCHAR* subpath,
+    const RcloneExecOptions* options,
+    WIN32_FIND_DATAW** out_items,
+    size_t* out_count,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+);
+
+/*
+ * rclone_list_folder() of a folder that has a file of the same name beside it (S3 and the like hold
+ * "a.txt" and "a.txt/b"): there rclone lists the file, so the folder is read through the one above.
+ * No entries: there is only the file. rclone_list_versions() and rclone_folders_holding() find that
+ * out themselves.
+ */
+RcloneResult rclone_list_folder_beside_file(
     const WCHAR* rclone_exe,
     const RcloneAccess* access,
     const WCHAR* remote,

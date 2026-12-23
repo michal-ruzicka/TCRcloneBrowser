@@ -116,6 +116,11 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         if (st != LISTING_OK) continue;
         CHECK(strlen(entry.path) < sizeof(entry.path) && !strchr(entry.first, '/'));
         if (listing_entry_deleted(&entry, latest)) CHECK(listing_entry_earlier(&entry));
+        static char folder[LISTING_NAME_BYTES];
+        static ListingEntry below;
+        memcpy(folder, entry.first, sizeof(folder));
+        below = entry;
+        CHECK(listing_entry_below(&below, folder) == (entry.nested && folder[0] != '\0'));
     }
     char remote[64], bucket[16];
     if (!listing_parse_features(text, size, remote, sizeof(remote), bucket, sizeof(bucket))) {

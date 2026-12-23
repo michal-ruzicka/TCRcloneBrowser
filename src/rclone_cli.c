@@ -1133,9 +1133,78 @@ static WCHAR* remote_argument(const WCHAR* remote, const WCHAR* subpath, RcloneR
     return quoted;
 }
 
+/* The last component of `subpath` in UTF-8, "" for none or one too long */
+static void last_component_utf8(const WCHAR* subpath, char* out, size_t cap) {
+    size_t len = wcslen(subpath);
+    while (len > 0 && subpath[len - 1] == L'\\') len--;
+    size_t start = len;
+    while (start > 0 && subpath[start - 1] != L'\\') start--;
+    int n = len > start ? WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, subpath + start, (int)(len - start), out,
+                                              (int)cap - 1, NULL, NULL)
+                        : 0;
+    out[n > 0 ? n : 0] = '\0';
+}
+
+/*
+ * The arguments of `lsjson` listing the folder `subpath` of `remote`, on the heap; NULL with
+ * `*result` set. `recursive`: everything below it.
+ *
+ * `beside_file`: the folder has a file of its name beside it (S3 allows both), which rclone lists
+ * when given that path. So the folder above is listed, of it only what is in this one: -R
+ * --max-depth 2 --include with the pattern of all below "/<name>/". The paths then start with
+ * "<name>/", and the folder itself is listed too.
+ */
+static WCHAR* lsjson_arguments(const RcloneAccess* access, const WCHAR* remote, const WCHAR* subpath, BOOL recursive,
+                               BOOL beside_file, RcloneResult* result) {
+    size_t len = wcslen(subpath), cap = MAX_REMOTE_PATH * 4 + 128;
+    WCHAR* folder  = _wcsdup(subpath);
+    WCHAR* pattern = (WCHAR*)malloc((len * 2 + 8) * sizeof(WCHAR));
+    WCHAR* args    = (WCHAR*)malloc(cap * sizeof(WCHAR));
+    WCHAR *target = NULL, *include = NULL;
+    BOOL ok = FALSE;
+    *result = RCLONE_ERR_OUT_OF_MEMORY;
+    if (!folder || !pattern || !args) goto done;
+    if (beside_file) {
+        while (len > 0 && folder[len - 1] == L'\\') len--;
+        size_t start = len, o = 0;
+        while (start > 0 && folder[start - 1] != L'\\') start--;
+        if (start == len) {
+            *result = RCLONE_ERR_INVALID_ARG;
+            goto done;
+        }
+        pattern[o++] = L'/';
+        for (size_t i = start; i < len; ++i) { /* The name as it is: rclone's patterns escape with '\' */
+            if (wcschr(L"*?[]{}", folder[i])) pattern[o++] = L'\\';
+            pattern[o++] = folder[i];
+        }
+        wmemcpy(pattern + o, L"/**", 4);
+        folder[start] = L'\0';
+        include       = rclone_quote_arg(pattern);
+        if (!include) goto done;
+    }
+    target = remote_argument(remote, folder, result);
+    if (!target) goto done;
+    ok = _snwprintf_s(args, cap, _TRUNCATE, L"lsjson %ls%ls%ls--no-mimetype %ls%ls%ls-- %ls",
+                      recursive || beside_file ? L"-R " : L"", beside_file && !recursive ? L"--max-depth 2 " : L"",
+                      no_modtime_arg(access), include ? L"--include " : L"", include ? include : L"",
+                      include ? L" " : L"", target) > 0;
+    *result = ok ? RCLONE_OK : RCLONE_ERR_INVALID_ARG;
+done:
+    free(folder);
+    free(pattern);
+    free(include);
+    free(target);
+    if (!ok) {
+        free(args);
+        args = NULL;
+    }
+    return args;
+}
+
 typedef struct {
     ListingStream stream;
     FindList list;
+    BOOL beside_file; /* Listed from the folder above (lsjson_arguments) */
 } ListFolderState;
 
 static RcloneResult list_folder_line(const char* line, size_t len, void* ctx) {
@@ -1143,38 +1212,29 @@ static RcloneResult list_folder_line(const char* line, size_t len, void* ctx) {
     ListingItem item;
     ListingStatus s = listing_stream_line(&st->stream, line, len, &item);
     if (s == LISTING_BAD_JSON) return RCLONE_ERR_JSON_PARSE;
-    if (s == LISTING_SKIP) return RCLONE_OK;
+    if (s == LISTING_SKIP || (st->beside_file && !item.nested)) return RCLONE_OK;
     WIN32_FIND_DATAW fd;
     if (!item_to_find_data(&item, &fd)) return RCLONE_OK;
     if (st->list.count >= RCLONE_MAX_FOLDER_ENTRIES) return RCLONE_ERR_TOO_MANY;
     return find_list_add(&st->list, &fd) ? RCLONE_OK : RCLONE_ERR_OUT_OF_MEMORY;
 }
 
-RcloneResult rclone_list_folder(
-    const WCHAR* rclone_exe,
-    const RcloneAccess* access,
-    const WCHAR* remote,
-    const WCHAR* subpath,
-    const RcloneExecOptions* options,
-    WIN32_FIND_DATAW** out_items,
-    size_t* out_count,
-    WCHAR* out_error_msg,
-    size_t err_capacity
-) {
+static RcloneResult list_folder(const WCHAR* rclone_exe, const RcloneAccess* access, const WCHAR* remote,
+                                const WCHAR* subpath, BOOL beside_file, const RcloneExecOptions* options,
+                                WIN32_FIND_DATAW** out_items, size_t* out_count, WCHAR* out_error_msg,
+                                size_t err_capacity) {
     if (out_error_msg && err_capacity > 0) out_error_msg[0] = L'\0';
-    if (!rclone_exe || !access || !out_items || !out_count) return RCLONE_ERR_INVALID_ARG;
+    if (!rclone_exe || !access || !subpath || !out_items || !out_count) return RCLONE_ERR_INVALID_ARG;
     *out_items = NULL;
     *out_count = 0;
     RcloneResult res = RCLONE_OK;
-    WCHAR* target = remote_argument(remote, subpath, &res);
-    if (!target) return res;
-    WCHAR args[MAX_REMOTE_PATH * 2 + 64];
-    _snwprintf_s(args, _countof(args), _TRUNCATE, L"lsjson %ls--no-mimetype -- %ls", no_modtime_arg(access), target);
-    free(target);
+    WCHAR* args      = lsjson_arguments(access, remote, subpath, FALSE, beside_file, &res);
+    if (!args) return res;
 
     ListFolderState st;
     memset(&st, 0, sizeof(st));
     listing_stream_init(&st.stream);
+    st.beside_file = beside_file;
     RcloneExecOptions opts;
     memset(&opts, 0, sizeof(opts));
     if (options) opts = *options;
@@ -1182,6 +1242,7 @@ RcloneResult rclone_list_folder(
     opts.line_ctx  = &st;
     RcloneCommandOutput cmd_out;
     res = run_and_check(rclone_exe, access, args, &opts, &cmd_out, out_error_msg, err_capacity);
+    free(args);
     if (res == RCLONE_OK) {
         rclone_free_command_output(&cmd_out);
         if (!listing_stream_complete(&st.stream)) res = RCLONE_ERR_JSON_PARSE;
@@ -1200,11 +1261,45 @@ RcloneResult rclone_list_folder(
     return RCLONE_OK;
 }
 
+RcloneResult rclone_list_folder(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const WCHAR* remote,
+    const WCHAR* subpath,
+    const RcloneExecOptions* options,
+    WIN32_FIND_DATAW** out_items,
+    size_t* out_count,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+) {
+    return list_folder(rclone_exe, access, remote, subpath, FALSE, options, out_items, out_count, out_error_msg,
+                       err_capacity);
+}
+
+RcloneResult rclone_list_folder_beside_file(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const WCHAR* remote,
+    const WCHAR* subpath,
+    const RcloneExecOptions* options,
+    WIN32_FIND_DATAW** out_items,
+    size_t* out_count,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+) {
+    return list_folder(rclone_exe, access, remote, subpath, TRUE, options, out_items, out_count, out_error_msg,
+                       err_capacity);
+}
+
 typedef struct {
     ListingStream stream;
     const char* file; /* UTF-8; NULL: every entry of the folder */
     RcloneVersion* items;
     size_t count, cap;
+    BOOL beside_file; /* Listed from the folder above (lsjson_arguments) */
+    size_t seen;      /* Entries listed */
+    char self[LISTING_NAME_BYTES]; /* The name of the folder */
+    BOOL self_seen;   /* The first entry is a file of that name */
 } ListVersionsState;
 
 static RcloneResult list_versions_line(const char* line, size_t len, void* ctx) {
@@ -1212,7 +1307,9 @@ static RcloneResult list_versions_line(const char* line, size_t len, void* ctx) 
     ListingItem item;
     ListingStatus s = listing_stream_line(&st->stream, line, len, &item);
     if (s == LISTING_BAD_JSON) return RCLONE_ERR_JSON_PARSE;
-    if (s == LISTING_SKIP || (item.is_dir && st->file)) return RCLONE_OK;
+    if (s == LISTING_SKIP || (st->beside_file && !item.nested)) return RCLONE_OK;
+    if (st->seen++ == 0) st->self_seen = !item.is_dir && strcmp(item.name, st->self) == 0;
+    if (item.is_dir && st->file) return RCLONE_OK;
     uint64_t ticks = 0;
     char base[LISTING_NAME_BYTES];
     if (st->file) {
@@ -1241,9 +1338,10 @@ static RcloneResult list_versions_line(const char* line, size_t len, void* ctx) 
     return RCLONE_OK;
 }
 
-/* One `lsjson` of `target` with versions (and deletion markers when `deleted`) into `st` */
-static RcloneResult run_versions_listing(const WCHAR* rclone_exe, const RcloneAccess* access, const WCHAR* target,
-                                         BOOL deleted, const RcloneExecOptions* options, ListVersionsState* st,
+/* One `lsjson` of `folder` with versions (and deletion markers when `deleted`) into `st` */
+static RcloneResult run_versions_listing(const WCHAR* rclone_exe, const RcloneAccess* access, const WCHAR* remote,
+                                         const WCHAR* folder, BOOL deleted, const RcloneExecOptions* options,
+                                         ListVersionsState* st,
                                          WCHAR* out_error_msg, size_t err_capacity) {
     /* The run's options, listing versions instead of as of a time, with the server's times */
     RcloneOptions run_options;
@@ -1257,9 +1355,9 @@ static RcloneResult run_versions_listing(const WCHAR* rclone_exe, const RcloneAc
     RcloneAccess run_access      = *access;
     run_access.options           = &run_options;
 
-    WCHAR args[MAX_REMOTE_PATH * 2 + 64];
-    _snwprintf_s(args, _countof(args), _TRUNCATE, L"lsjson %ls--no-mimetype -- %ls", no_modtime_arg(&run_access),
-                 target);
+    RcloneResult res = RCLONE_OK;
+    WCHAR* args      = lsjson_arguments(&run_access, remote, folder, FALSE, st->beside_file, &res);
+    if (!args) return res;
     listing_stream_init(&st->stream);
     RcloneExecOptions opts;
     memset(&opts, 0, sizeof(opts));
@@ -1267,7 +1365,8 @@ static RcloneResult run_versions_listing(const WCHAR* rclone_exe, const RcloneAc
     opts.line_proc = list_versions_line;
     opts.line_ctx  = st;
     RcloneCommandOutput cmd_out;
-    RcloneResult res = run_and_check(rclone_exe, &run_access, args, &opts, &cmd_out, out_error_msg, err_capacity);
+    res = run_and_check(rclone_exe, &run_access, args, &opts, &cmd_out, out_error_msg, err_capacity);
+    free(args);
     if (res == RCLONE_OK) {
         rclone_free_command_output(&cmd_out);
         if (!listing_stream_complete(&st->stream)) res = RCLONE_ERR_JSON_PARSE;
@@ -1341,6 +1440,10 @@ typedef struct {
     size_t count, missing;
     BOOL* holds;
     RcloneHolds what;
+    char self[LISTING_NAME_BYTES]; /* The name of the folder */
+    BOOL beside_file;              /* Listed from the folder above (lsjson_arguments) */
+    size_t seen;
+    BOOL self_seen; /* The first entry is a file of that name */
 } HoldingState;
 
 static int compare_folder_names(const void* a, const void* b) {
@@ -1351,12 +1454,16 @@ static RcloneResult holding_line(const char* line, size_t len, void* ctx) {
     HoldingState* st = (HoldingState*)ctx;
     ListingStatus s  = listing_stream_entry(&st->stream, line, len, &st->entry);
     if (s == LISTING_BAD_JSON) return RCLONE_ERR_JSON_PARSE;
-    if (s == LISTING_SKIP) return RCLONE_OK;
+    if (s == LISTING_SKIP || (st->beside_file && !listing_entry_below(&st->entry, st->self))) return RCLONE_OK;
     const ListingEntry* e = &st->entry;
-    /* Something in a folder; as of a time also the folder itself (an object "<folder>/") */
+    if (st->seen++ == 0) st->self_seen = !e->is_dir && !e->nested && strcmp(e->first, st->self) == 0;
+    /*
+     * Something in a folder; as of a time also the folder itself (an object "<folder>/"), except
+     * with --include, where rclone lists every folder there ever was
+     */
     BOOL counts = st->what == RCLONE_HOLDS_DELETED   ? listing_entry_deleted(e, st->latest) && e->nested
                   : st->what == RCLONE_HOLDS_EARLIER ? e->nested && listing_entry_earlier(e)
-                                                     : e->nested || e->is_dir;
+                                                     : e->nested || (e->is_dir && !st->beside_file);
     if (!counts || e->first[0] == '\0' || strcmp(e->first, st->last) == 0) return RCLONE_OK;
     memcpy(st->last, e->first, strlen(e->first) + 1);
     WCHAR name[MAX_PATH];
@@ -1392,15 +1499,12 @@ RcloneResult rclone_folders_holding(
     }
     if (folder_count == 0) return RCLONE_OK;
     RcloneResult res    = RCLONE_OK;
-    WCHAR* target       = remote_argument(remote, subpath, &res);
     FolderName* folders = (FolderName*)malloc(folder_count * sizeof(FolderName));
     HoldingState* st    = (HoldingState*)calloc(1, sizeof(HoldingState));
-    if (target && (!folders || !st)) res = RCLONE_ERR_OUT_OF_MEMORY;
-    if (!target || !folders || !st) {
-        free(target);
+    if (!folders || !st) {
         free(folders);
         free(st);
-        return res;
+        return RCLONE_ERR_OUT_OF_MEMORY;
     }
     size_t n = 0;
     for (size_t i = 0; i < count && n < folder_count; ++i) {
@@ -1422,12 +1526,7 @@ RcloneResult rclone_folders_holding(
     }
     RcloneAccess run_access = *access;
     run_access.options      = &run_options;
-    WCHAR args[MAX_REMOTE_PATH * 2 + 64];
-    _snwprintf_s(args, _countof(args), _TRUNCATE, L"lsjson -R %ls--no-mimetype -- %ls", no_modtime_arg(&run_access),
-                 target);
-    free(target);
-
-    listing_stream_init(&st->stream);
+    last_component_utf8(subpath, st->self, sizeof(st->self));
     st->folders = folders;
     st->count = st->missing = n;
     st->holds   = holds;
@@ -1437,11 +1536,23 @@ RcloneResult rclone_folders_holding(
     if (options) opts = *options;
     opts.line_proc = holding_line;
     opts.line_ctx  = st;
-    RcloneCommandOutput cmd_out;
-    res = run_and_check(rclone_exe, &run_access, args, &opts, &cmd_out, out_error_msg, err_capacity);
-    if (res == RCLONE_OK) {
-        rclone_free_command_output(&cmd_out);
-        if (!listing_stream_complete(&st->stream)) res = RCLONE_ERR_JSON_PARSE;
+    for (int run = 0; run < 2; ++run) {
+        WCHAR* args = lsjson_arguments(&run_access, remote, subpath, TRUE, st->beside_file, &res);
+        if (!args) break;
+        listing_stream_init(&st->stream);
+        RcloneCommandOutput cmd_out;
+        res = run_and_check(rclone_exe, &run_access, args, &opts, &cmd_out, out_error_msg, err_capacity);
+        free(args);
+        if (res == RCLONE_OK) {
+            rclone_free_command_output(&cmd_out);
+            if (!listing_stream_complete(&st->stream)) res = RCLONE_ERR_JSON_PARSE;
+        }
+        if (res != RCLONE_OK || st->seen != 1 || !st->self_seen) break;
+        /*
+         * The file beside the folder was listed. With --include rclone sorts by name, a version often
+         * before its latest: a folder may then be taken to hold deleted files when it holds none.
+         */
+        st->beside_file = TRUE;
     }
     if (st->missing == 0) res = RCLONE_OK;
     free(folders);
@@ -1472,22 +1583,35 @@ RcloneResult rclone_list_versions(
          WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, file_name, -1, file, (int)sizeof(file), NULL, NULL) <= 0)) {
         return RCLONE_ERR_INVALID_ARG;
     }
-    RcloneResult res = RCLONE_OK;
-    WCHAR* target    = remote_argument(remote, folder, &res);
-    if (!target) return res;
-
     ListVersionsState st, markers;
     memset(&st, 0, sizeof(st));
     memset(&markers, 0, sizeof(markers));
     st.file      = file_name ? file : NULL;
     markers.file = st.file;
-    res = run_versions_listing(rclone_exe, access, target, FALSE, options, &st, out_error_msg, err_capacity);
+    last_component_utf8(folder, st.self, sizeof(st.self));
+    RcloneResult res = run_versions_listing(rclone_exe, access, remote, folder, FALSE, options, &st, out_error_msg,
+                                            err_capacity);
+    if (res == RCLONE_OK && st.seen == 1 && st.self_seen) { /* Perhaps the file beside the folder */
+        ListVersionsState below;
+        memset(&below, 0, sizeof(below));
+        below.file        = st.file;
+        below.beside_file = TRUE;
+        res = run_versions_listing(rclone_exe, access, remote, folder, FALSE, options, &below, out_error_msg,
+                                   err_capacity);
+        if (res == RCLONE_OK && below.seen > 0) {
+            free(st.items);
+            st                  = below;
+            markers.beside_file = TRUE;
+        } else {
+            free(below.items);
+        }
+    }
     if (res == RCLONE_OK && with_deleted) {
-        res = run_versions_listing(rclone_exe, access, target, TRUE, options, &markers, out_error_msg, err_capacity);
+        res = run_versions_listing(rclone_exe, access, remote, folder, TRUE, options, &markers, out_error_msg,
+                                   err_capacity);
         if (res == RCLONE_OK) res = add_deletion_markers(&st, &markers);
     }
     free(markers.items);
-    free(target);
     if (res == RCLONE_ERR_TOO_MANY && out_error_msg && err_capacity > 0) {
         _snwprintf_s(out_error_msg, err_capacity, _TRUNCATE, L"More than %u versions, more than the plugin lists.",
                      (unsigned)RCLONE_MAX_FOLDER_ENTRIES);

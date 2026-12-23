@@ -1730,6 +1730,7 @@ static void fake_versions(FakeSetup* s, HWND total_cmd) {
 
     /* Alt+Enter: on a file "File versions", on a version its time */
     reset_callbacks(1);
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\vers", names, _countof(names), NULL) == 2, "The folder listed");
     g_copydata.count = 0;
     answer.caption   = L"fk properties";
     answer.time      = NULL;
@@ -1751,8 +1752,8 @@ static void fake_versions(FakeSetup* s, HWND total_cmd) {
     EXPECT_TRUE(properties_with_dialog(p, total_cmd, path, &answer) == FS_EXEC_OK, "File versions there");
     pump_messages(300);
     EXPECT_TRUE(g_copydata.count == 1 && copydata_path(got, _countof(got)) &&
-                    wcscmp(got, L"\\\\\\TCRcloneBrowser\\Plain\\fk [2026-12-01 12.00.00]\\vers\\report.docx\\") == 0,
-                "...the folder below the time");
+                    wcscmp(got, L"\\\\\\TCRcloneBrowser\\Plain\\fk [versions]\\vers\\report.docx\\") == 0,
+                "...where the path cannot be a folder of that name, as its folder was not listed");
     answer.button = IDCANCEL;
     EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk\\vers", &answer) == FS_EXEC_OK && answer.found &&
                     answer.versions_enabled,
@@ -1821,6 +1822,11 @@ static void fake_versions(FakeSetup* s, HWND total_cmd) {
     EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\folders", names, _countof(names), NULL) == 5 &&
                     count_in_file(s->rclone_log, "|lsjson|-R|") == below,
                 "The folder as it is: as rclone lists it, nothing asked below it");
+    EXPECT_TRUE(get_file(p, L"\\Plain\\fk\\folders\\empty", s->local, FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_OK &&
+                    file_is(s->local, "abc"),
+                "A file listed after a folder of the same name (S3) is copied, not refused as a folder");
+    EXPECT_TRUE(get_file(p, L"\\Plain\\fk\\folders\\live", s->local, FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_NOTFOUND,
+                "...while a folder alone still is");
     EXPECT_TRUE(list_names(p, L"\\Plain\\fk [2026-12-01 12.00.00]\\folders", names, _countof(names), NULL) == 3 &&
                     wcscmp(names, L"live|marked|empty|") == 0,
                 "As of a time: without the folders that held nothing; a file of such a name stays");
@@ -1842,6 +1848,48 @@ static void fake_versions(FakeSetup* s, HWND total_cmd) {
     EXPECT_TRUE(list_names(p, L"\\Plain\\fk [2026-12-01 12.00.00]", names, _countof(names), NULL) == 5 &&
                     count_in_file(s->rclone_log, "|lsjson|-R|") == below,
                 "The buckets at the root of the remote are all shown, and not read");
+
+    /* S3 can hold a file and a folder of one name; rclone given that path takes the file while there is one */
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\clash\\both", names, _countof(names), NULL) == 2 &&
+                    wcscmp(names, L"sub|latest both|") == 0 &&
+                    count_in_file(s->rclone_log, "|lsjson|-R|--max-depth|2|--no-mimetype|--include|/both/**|--|fk:clash\n") == 1,
+                "A folder beside a file of its name: what is in it, read through the folder above");
+    EXPECT_TRUE(get_file(p, L"\\Plain\\fk\\clash\\both\\latest both", s->local, FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_OK &&
+                    file_is(s->local, "real"),
+                "...a file there named like a version of the other is copied itself");
+    EXPECT_TRUE(s->p.disconnect_w(root) || TRUE, "Listings dropped");
+    EXPECT_TRUE(get_file(p, L"\\Plain\\fk\\clash\\both\\latest both", s->local, FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_OK &&
+                    file_is(s->local, "real"),
+                "...also when not listed lately");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\clash\\[x]", names, _countof(names), NULL) == 1 &&
+                    wcscmp(names, L"in.txt|") == 0,
+                "...a name with characters of rclone's patterns");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [2026-12-01 12.00.00]\\clash\\both", names, _countof(names), NULL) == 1 &&
+                    wcscmp(names, L"latest both|") == 0,
+                "...as of a time, without the folders that held nothing");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\clash", names, _countof(names), NULL) == 3, "The folder above");
+    answer.button    = 1007;
+    g_copydata.count = 0;
+    EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk\\clash\\both", &answer) == FS_EXEC_OK, "File versions");
+    pump_messages(300);
+    EXPECT_TRUE(g_copydata.count == 1 && copydata_path(got, _countof(got)) &&
+                    wcscmp(got, L"\\\\\\TCRcloneBrowser\\Plain\\fk [versions]\\clash\\both\\") == 0,
+                "...of such a file go to where the path means its versions");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [versions]\\clash", names, _countof(names), NULL) == 3 &&
+                    wcscmp(names, L"both|gone|versions.csv|") == 0 &&
+                    list_names(p, L"\\Plain\\fk [versions]\\clash\\both", names, _countof(names), NULL) == 2 &&
+                    wcsstr(names, L"latest both|") &&
+                    get_file(p, L"\\Plain\\fk [versions]\\clash\\both\\latest both", s->local, FS_COPYFLAGS_OVERWRITE,
+                             NULL) == FS_FILE_OK && file_is(s->local, "abc"),
+                "...and list them");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [deleted]\\clash", names, _countof(names), NULL) == 4 &&
+                    wcscmp(names, L"both|gone|gone|deleted.csv|") == 0 &&
+                    list_names(p, L"\\Plain\\fk [deleted]\\clash\\both", names, _countof(names), NULL) == 3 &&
+                    wcscmp(names, L"sub|y.txt|deleted.csv|") == 0,
+                "Deleted files: the folder beside a file, and what was deleted from it");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [deleted]\\clash\\gone", names, _countof(names), NULL) == 2 &&
+                    wcscmp(names, L"y.txt|deleted.csv|") == 0,
+                "...the same beside a deleted file");
 
     /* The files of a folder that have earlier versions: "File versions" on it, "<remote> [versions]" */
     reset_callbacks(1);

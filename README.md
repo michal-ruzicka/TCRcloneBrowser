@@ -606,6 +606,13 @@ The sample file explains every setting in detail.
   valid UTF-8, holding `\` or `/`, only dots and spaces, or longer than 259
   characters (765 bytes in UTF-8). Remotes named with a single letter are
   left out too: rclone on Windows reads `C:` as the drive.
+- S3 and similar storage can hold a file `a.txt` and also files below
+  `a.txt/`; the folder then lists the name twice, as a file and as a folder.
+  Viewing and copying take the file, entering takes the folder. The file's
+  versions are then reached by `File versions` (`Alt+Enter`), which goes to
+  `<remote> [versions]\...\a.txt\`; those of the files in the folder by the
+  same button on each of them. Windows cannot hold both names in one folder,
+  so copying both to one place fails for the second.
 - Copying refuses a target path with a name Windows stores differently
   (`a:b`, `CON`, `name.`, `name `) or with a bidi override, also in the
   folders Total Commander creates for a copied folder.

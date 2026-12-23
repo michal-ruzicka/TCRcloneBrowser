@@ -22,6 +22,7 @@ typedef struct {
     uint64_t size;                 /* Bytes, or LISTING_SIZE_UNKNOWN (rclone's -1: Google Docs, folders) */
     uint64_t mtime;                /* FILETIME ticks (UTC), or LISTING_TIME_UNKNOWN */
     int is_dir;
+    int nested;                    /* In a recursive listing: not directly in the folder listed */
 } ListingItem;
 
 typedef enum {
@@ -73,6 +74,12 @@ typedef struct {
 
 /* listing_stream_line() for a recursive listing: LISTING_OK for an item, whatever its name */
 ListingStatus listing_stream_entry(ListingStream* s, const char* line, size_t len, ListingEntry* out);
+
+/*
+ * Makes the path of `e` one below the folder `folder` (UTF-8) of those listed; 0, `e` unchanged, when
+ * it is not in it
+ */
+int listing_entry_below(ListingEntry* e, const char* folder);
 
 /*
  * For `rclone lsjson -R --s3-versions` (or --b2-versions), which lists a file's latest version
