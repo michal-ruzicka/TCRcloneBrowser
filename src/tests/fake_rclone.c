@@ -412,6 +412,14 @@ int main(int argc, char** argv) {
                 "{\"name\":\"\\u010de\\u0161tina\",\"type\":\"alias\",\"source\":\"file\",\"description\":\"\"}]\n");
         return 0;
     }
+    if (strcmp(cmd, "config") == 0) { /* Of a remote's settings only the provider (vendor...) is for the plugin */
+        char f_type[32] = "local";
+        GetEnvironmentVariableA("FAKE_RCLONE_F_TYPE", f_type, sizeof(f_type));
+        if (strcmp(sub, "redacted") != 0 || !target || after_end != 0) return 98;
+        printf("[%s]\ntype = %s\nprovider = Ceph\nvendor = next\"cloud\nsecret_access_key = XXX\n"
+               "### Double check the config for sensitive info before posting publicly\n", target, f_type);
+        return 0;
+    }
     if (!target || strncmp(target, "fk:", 3) != 0) {
         log_json("critical", "Failed to create file system for \\\"x:\\\": didn't find section in config file (\\\"x\\\")");
         return 1;

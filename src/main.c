@@ -1396,6 +1396,7 @@ static RcloneResult run_with_password(const PluginConfig* cfg, const RcloneConfi
 typedef struct {
     WCHAR type[RCLONE_WORD_CHARS]; /* "s3", "b2", "crypt"...; "alias" only when what it leads to is not known */
     BOOL alias;                    /* The type is that of the remote an alias leads to */
+    WCHAR name[MAX_PATH];          /* That remote's name, "": defined on the fly */
     WCHAR bucket[MAX_PATH];        /* The bucket such an alias starts in, "": none */
 } RemoteType;
 
@@ -1479,10 +1480,10 @@ static RcloneResult as_of_probe_operation(const ConfigCall* call, void* ctx_ptr)
         if (res != RCLONE_OK) return res;
         BOOL resolved = TRUE;
         if (wcscmp(pr->known.type, L"alias") == 0) {
-            RemoteType behind = {{0}, TRUE, {0}};
+            RemoteType behind = {{0}, TRUE, {0}, {0}};
             WCHAR why[256];
-            res = rclone_alias_target(call->cfg->rclone_path, call->access, call->exec, pr->remote, behind.type,
-                                      behind.bucket, why, _countof(why));
+            res = rclone_alias_target(call->cfg->rclone_path, call->access, call->exec, pr->remote, behind.name,
+                                      behind.type, behind.bucket, why, _countof(why));
             if (res == RCLONE_ERR_PASSWORD_NEEDED || res == RCLONE_ERR_WRONG_PASSWORD || res == RCLONE_ERR_CANCELLED) {
                 return res;
             }
@@ -2159,6 +2160,19 @@ static RcloneResult details_operation(const ConfigCall* call, void* ctx_ptr) {
                                call->exec, ctx->text, sizeof(ctx->text), call->err, call->err_cap);
 }
 
+/* What service_operation() reads: which service a remote uses (rclone_remote_service) */
+typedef struct {
+    const WCHAR* remote;
+    const WCHAR* type;
+    WCHAR value[RCLONE_SERVICE_CHARS];
+} ServiceRead;
+
+static RcloneResult service_operation(const ConfigCall* call, void* ctx_ptr) {
+    ServiceRead* ctx = (ServiceRead*)ctx_ptr;
+    return rclone_remote_service(call->cfg->rclone_path, call->access, call->exec, ctx->remote, ctx->type, ctx->value,
+                                 call->err, call->err_cap);
+}
+
 /* Appends to `out` (`cap` units) formatted text, its line breaks made CRLF for an edit field */
 static void details_add(WCHAR* out, size_t cap, const WCHAR* format, ...) {
     WCHAR text[1024];
@@ -2172,6 +2186,26 @@ static void details_add(WCHAR* out, size_t cap, const WCHAR* format, ...) {
         out[len++] = *p;
     }
     out[len] = L'\0';
+}
+
+/* Appends the line about a remote itself: its type, what an alias leads to, the service it uses */
+static void describe_remote(const PluginConfig* cfg, const RcloneConfigEntry* entry, const WCHAR* remote,
+                            const RemoteType* known, const RcloneExecOptions* exec, WCHAR* out, size_t cap) {
+    const WCHAR* type = known->type[0] != L'\0' ? known->type : L"unknown";
+    details_add(out, cap, L"Remote %ls, ", remote);
+    if (known->alias && known->name[0] != L'\0') {
+        details_add(out, cap, L"an alias of %ls, of type %ls", known->name, type);
+    } else {
+        details_add(out, cap, known->alias ? L"an alias of a remote of type %ls" : L"of type %ls", type);
+    }
+    ServiceRead service = {known->alias ? known->name : remote, known->type, {0}};
+    const WCHAR* label  = service.remote[0] != L'\0' ? rclone_service_label(known->type) : NULL;
+    WCHAR unused[256];
+    if (label && run_with_password(cfg, entry, remote, NULL, exec, service_operation, &service, unused,
+                                   _countof(unused)) == RCLONE_OK && service.value[0] != L'\0') {
+        details_add(out, cap, L", %ls %ls", label, service.value);
+    }
+    details_add(out, cap, L"\n");
 }
 
 /* Appends UTF-8 lines (rclone_stat_details) to `out`, CRLF */
@@ -2395,10 +2429,7 @@ static DECLSPEC_NOINLINE int show_as_of(HWND main_win, const WCHAR* remote_name,
         size_t cap = _countof(d->details);
         if (folder) {
             if (path_len == 0) {
-                details_add(d->details, cap,
-                            pr->known.alias ? L"Remote %ls, an alias of a remote of type %ls\n"
-                                            : L"Remote %ls, of type %ls\n", where->remote,
-                            pr->known.type[0] != L'\0' ? pr->known.type : L"unknown");
+                describe_remote(&cfg, entry, where->remote, &pr->known, &exec, d->details, cap);
             } else {
                 details_add(d->details, cap, L"Folder %ls:%.*ls\n", where->remote, (int)path_len, sub);
             }

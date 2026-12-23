@@ -1854,14 +1854,15 @@ RcloneResult rclone_alias_target(
     const RcloneAccess* access,
     const RcloneExecOptions* options,
     const WCHAR* remote,
+    WCHAR* out_name,
     WCHAR* out_type,
     WCHAR* out_bucket,
     WCHAR* out_error_msg,
     size_t err_capacity
 ) {
     if (out_error_msg && err_capacity > 0) out_error_msg[0] = L'\0';
-    if (!rclone_exe || !access || !remote || !out_type || !out_bucket) return RCLONE_ERR_INVALID_ARG;
-    out_type[0] = out_bucket[0] = L'\0';
+    if (!rclone_exe || !access || !remote || !out_name || !out_type || !out_bucket) return RCLONE_ERR_INVALID_ARG;
+    out_name[0] = out_type[0] = out_bucket[0] = L'\0';
     RcloneResult res = RCLONE_OK;
     WCHAR* target    = remote_argument(remote, L"", &res);
     if (!target) return res;
@@ -1883,16 +1884,93 @@ RcloneResult rclone_alias_target(
         if (copy_word(name + 1, strlen(name + 1), is_type_char, out_type)) return RCLONE_OK;
         ok = FALSE;
     }
-    WCHAR wide[MAX_PATH];
-    if (ok && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, wide, _countof(wide)) > 0) {
-        res = rclone_remote_type(rclone_exe, access, options, wide, out_type, out_error_msg, err_capacity);
+    if (ok && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, out_name, MAX_PATH) > 0) {
+        res = rclone_remote_type(rclone_exe, access, options, out_name, out_type, out_error_msg, err_capacity);
     } else {
         res = RCLONE_ERR_JSON_PARSE;
         if (out_error_msg && err_capacity > 0) {
             wcsncpy_s(out_error_msg, err_capacity, L"rclone did not tell what the alias leads to.", _TRUNCATE);
         }
     }
-    if (res != RCLONE_OK) out_type[0] = out_bucket[0] = L'\0';
+    if (res != RCLONE_OK) out_name[0] = out_type[0] = out_bucket[0] = L'\0';
+    return res;
+}
+
+static const struct {
+    const WCHAR *type, *label;
+    const char* key;
+} kServices[] = {
+    {L"s3", L"provider", "provider"}, {L"webdav", L"vendor", "vendor"}, {L"onedrive", L"drive type", "drive_type"}};
+
+const WCHAR* rclone_service_label(const WCHAR* type) {
+    for (size_t i = 0; i < _countof(kServices); ++i) {
+        if (wcscmp(type, kServices[i].type) == 0) return kServices[i].label;
+    }
+    return NULL;
+}
+
+typedef struct {
+    const char* key;
+    WCHAR* value;
+} ServiceSearch;
+
+/* "<key> = <value>" of the one key wanted; every other line is passed over */
+static RcloneResult service_line(const char* line, size_t len, void* ctx) {
+    const ServiceSearch* s = (const ServiceSearch*)ctx;
+    size_t key_len         = strlen(s->key);
+    if (len > 0 && line[len - 1] == '\r') len--;
+    if (len <= key_len + 3 || memcmp(line, s->key, key_len) != 0 || memcmp(line + key_len, " = ", 3) != 0) {
+        return RCLONE_OK;
+    }
+    const char* value = line + key_len + 3;
+    size_t value_len  = len - key_len - 3;
+    if (value_len >= RCLONE_SERVICE_CHARS) return RCLONE_OK;
+    for (size_t i = 0; i < value_len; ++i) {
+        char c = value[i];
+        if (!is_letter(c) && !(c >= '0' && c <= '9') && c != '-' && c != '_' && c != '.' && c != ' ') return RCLONE_OK;
+    }
+    for (size_t i = 0; i < value_len; ++i) s->value[i] = (WCHAR)(unsigned char)value[i];
+    s->value[value_len] = L'\0';
+    return RCLONE_OK;
+}
+
+RcloneResult rclone_remote_service(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const RcloneExecOptions* options,
+    const WCHAR* remote,
+    const WCHAR* type,
+    WCHAR* out_value,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+) {
+    if (out_error_msg && err_capacity > 0) out_error_msg[0] = L'\0';
+    if (!rclone_exe || !access || !remote || !type || !out_value) return RCLONE_ERR_INVALID_ARG;
+    out_value[0]         = L'\0';
+    ServiceSearch search = {NULL, out_value};
+    for (size_t i = 0; i < _countof(kServices); ++i) {
+        if (wcscmp(type, kServices[i].type) == 0) search.key = kServices[i].key;
+    }
+    char name[LISTING_NAME_BYTES];
+    size_t name_len = 0;
+    if (!search.key || !component_utf8(remote, wcslen(remote), name, sizeof(name), &name_len) ||
+        !listing_remote_name_valid(name, name_len)) {
+        return RCLONE_ERR_INVALID_ARG;
+    }
+    WCHAR* quoted = rclone_quote_arg(remote);
+    if (!quoted) return RCLONE_ERR_OUT_OF_MEMORY;
+    WCHAR args[MAX_PATH * 2 + 64];
+    int n = _snwprintf_s(args, _countof(args), _TRUNCATE, L"config redacted -- %ls", quoted);
+    free(quoted);
+    if (n < 0) return RCLONE_ERR_INVALID_ARG;
+    RcloneExecOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    if (options) opts = *options;
+    opts.line_proc = service_line;
+    opts.line_ctx  = &search;
+    RcloneCommandOutput cmd_out;
+    RcloneResult res = run_and_check(rclone_exe, access, args, &opts, &cmd_out, out_error_msg, err_capacity);
+    if (res == RCLONE_OK) rclone_free_command_output(&cmd_out);
     return res;
 }
 

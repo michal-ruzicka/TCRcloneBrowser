@@ -1354,7 +1354,7 @@ static void fake_alias(FakeSetup* s) {
     SetEnvironmentVariableW(L"FAKE_RCLONE_F_BEHIND", L"My Drive");
     EXPECT_TRUE(s->p.disconnect_w(root) || TRUE, "Remembered types dropped");
     EXPECT_TRUE(properties_with_dialog(p, NULL, L"\\Plain\\fk", &answer) == FS_EXEC_OK && !answer.time_enabled &&
-                    wcsstr(answer.details, L"an alias of a remote of type drive\r\n"),
+                    wcsstr(answer.details, L"Remote fk, an alias of My Drive, of type drive\r\n"),
                 "An alias of a configured remote of another type: not offered as of a time");
     SetEnvironmentVariableW(L"FAKE_RCLONE_F_BEHIND", NULL);
     EXPECT_TRUE(s->p.disconnect_w(root) || TRUE, "Remembered types dropped");
@@ -1363,6 +1363,24 @@ static void fake_alias(FakeSetup* s) {
                 "An alias rclone cannot open: shown, without versions");
     SetEnvironmentVariableW(L"FAKE_RCLONE_F_TYPE", NULL);
     EXPECT_TRUE(s->p.disconnect_w(root) || TRUE, "Remembered types dropped");
+
+    /* Which service a remote uses, from its settings: the one value, if it is a plain word */
+    static const struct {
+        const WCHAR *type, *line;
+    } services[] = {{L"s3", L"Remote fk, of type s3, provider Ceph\r\n"},
+                    {L"webdav", L"Remote fk, of type webdav\r\n"}, /* The fake's vendor has a quote in it */
+                    {L"local", L"Remote fk, of type local\r\n"}};
+    int redacted = count_in_file(s->rclone_log, "|config|redacted|--|fk\n");
+    for (size_t i = 0; i < _countof(services); ++i) {
+        SetEnvironmentVariableW(L"FAKE_RCLONE_F_TYPE", services[i].type);
+        EXPECT_TRUE(properties_with_dialog(p, NULL, L"\\Plain\\fk", &answer) == FS_EXEC_OK &&
+                        wcsstr(answer.details, services[i].line) && !wcsstr(answer.details, L"XXX"),
+                    "The type of a remote, and its provider where there is such a setting");
+        EXPECT_TRUE(s->p.disconnect_w(root) || TRUE, "Remembered types dropped");
+    }
+    EXPECT_TRUE(count_in_file(s->rclone_log, "|config|redacted|--|fk\n") == redacted + 2,
+                "...asked only for types that have one");
+    SetEnvironmentVariableW(L"FAKE_RCLONE_F_TYPE", NULL);
 }
 
 /* The rclone command line at the bottom of the properties dialog (a remote of type local) */

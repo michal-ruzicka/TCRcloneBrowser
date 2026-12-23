@@ -7,8 +7,8 @@
  * Runs rclone.exe for the plugin: the only code that starts it. Every command is one of a fixed
  * set that reads and never writes a remote (rclone_read_version, rclone_list_remotes,
  * rclone_remote_type, rclone_list_folder, rclone_list_versions, rclone_stat, rclone_stat_details,
- * rclone_folders_holding, rclone_size, rclone_about, rclone_alias_target, rclone_bucket_versioning, rclone_copy_file); no
- * function takes rclone arguments from its caller, so nothing in the plugin can make rclone change
+ * rclone_folders_holding, rclone_size, rclone_about, rclone_alias_target, rclone_remote_service,
+ * rclone_bucket_versioning, rclone_copy_file); no function takes rclone arguments from its caller, so nothing in the plugin can make rclone change
  * a remote.
  */
 
@@ -210,7 +210,8 @@ RcloneResult rclone_remote_type(
  * What an alias remote leads to: `rclone backend features -- <remote>:` connects to it and prints
  * the remote behind it, through further aliases too (alias.go returns that remote's own Fs), and
  * its features. It changes nothing and, unlike `config show` or `config dump`, prints no secret.
- * `out_type` (RCLONE_WORD_CHARS) gets that remote's type, `out_bucket` (MAX_PATH) the bucket or
+ * `out_name` (MAX_PATH) gets that remote's name in the configuration ("" for one defined on the fly),
+ * `out_type` (RCLONE_WORD_CHARS) its type, `out_bucket` (MAX_PATH) the bucket or
  * first folder the alias starts in, "" for none.
  */
 RcloneResult rclone_alias_target(
@@ -218,8 +219,35 @@ RcloneResult rclone_alias_target(
     const RcloneAccess* access,
     const RcloneExecOptions* options,
     const WCHAR* remote,
+    WCHAR* out_name,
     WCHAR* out_type,
     WCHAR* out_bucket,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+);
+
+/* Upper bound of rclone_remote_service's value, terminator included */
+#define RCLONE_SERVICE_CHARS 64
+
+/*
+ * The setting that tells which service a remote of type `type` uses, for the user: "provider"
+ * (s3), "vendor" (webdav), "drive type" (onedrive); NULL for the other types
+ */
+const WCHAR* rclone_service_label(const WCHAR* type);
+
+/*
+ * That setting of `remote` ("Ceph", "nextcloud"...) into `out_value` (RCLONE_SERVICE_CHARS), "" when
+ * it is not set: `rclone config redacted -- <remote>`, which prints the remote's settings with XXX
+ * for the secret ones. rclone does not promise to know them all, so only this one line is kept, and
+ * only if it is a plain word; the rest is neither stored nor logged.
+ */
+RcloneResult rclone_remote_service(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const RcloneExecOptions* options,
+    const WCHAR* remote,
+    const WCHAR* type,
+    WCHAR* out_value,
     WCHAR* out_error_msg,
     size_t err_capacity
 );

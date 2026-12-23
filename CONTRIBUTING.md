@@ -447,7 +447,8 @@ Commander itself disables writing into the plugin; `F6` move arrives as
 `FsGetFileW` with `FS_COPYFLAGS_MOVE` and is refused. The plugin runs no
 rclone subcommand that writes: `version`, `listremotes`, `lsjson` (also
 `--stat`, `--metadata`, `--hash` and the S3/B2 version options), `cat`,
-`size --json`, `about --json`, `backend features -- <remote>:` and
+`size --json`, `about --json`, `config redacted -- <remote>`,
+`backend features -- <remote>:` and
 `backend versioning -- <remote>:[<bucket>]`.
 That last one sets versioning when given one more argument, so its command
 line is fixed in `rclone_bucket_versioning` with nothing after the bucket,

@@ -186,6 +186,9 @@ top, the details:
   Metadata is whatever whoever stored the file wrote: control characters,
   invisible ones and those that change the order text is shown in appear as
   `?`, and each value is cut after 1 KB.
+- **of the remote itself**: its type, for an alias the remote it leads to, and
+  the service where the type has such a setting: the S3 provider, the WebDAV
+  vendor, the kind of OneDrive.
 - **of a folder**: its path; **`Size`** counts the files below it and their
   size (`rclone size`, which lists every folder below it: on a large bucket
   that takes long). **`Space`**, on a folder or file, reads the space of the
@@ -524,7 +527,9 @@ The sample file explains every setting in detail.
 - Every rclone command the plugin runs only reads: `version`,
   `listremotes`, `lsjson` (with `--stat`, `--metadata`, `--hash`, and the
   S3/B2 options that list versions or show a time), `cat`, `size`, `about`,
-  `backend features` (what an alias leads to) and `backend versioning` with
+  `backend features` (what an alias leads to), `config redacted` (one
+  remote's settings with the secrets masked, of which only the provider or
+  vendor is used) and `backend versioning` with
   nothing after the bucket. Each command line
   is built from fixed text in one place (`rclone_cli.c`); the settings
   only switch a fixed list of options and never add one of their own.

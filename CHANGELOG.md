@@ -49,7 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Properties:** `Alt+Enter` inside any remote shows the details of a file
   (`lsjson --stat --metadata`, hashes where the remote stores them), the
   size of a folder (`rclone size`) and the space of the remote (`rclone
-  about`), the last two on request and stoppable. It also offers the
+  about`), the last two on request and stoppable; of a remote its type and
+  provider (S3, WebDAV, OneDrive). It also offers the
   `rclone lsl` command line listing the same item, to copy into a terminal.
 - **Google Drive settings** per alias: `DriveSkipGdocs`,
   `DriveSkipShortcuts`, `DriveSharedWithMe`, `DriveTrashedOnly`,

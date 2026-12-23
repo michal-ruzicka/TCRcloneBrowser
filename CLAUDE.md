@@ -104,7 +104,7 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   `--use-json-log`, the subcommand, then `--` before the remote path. The
   allowed subcommands are exactly `version`, `listremotes`, `lsjson`,
   `lsjson --stat` (also `--metadata`, `--hash`), `cat`, `size --json`,
-  `about --json`, `backend features -- <remote>:` and
+  `about --json`, `config redacted -- <remote>`, `backend features -- <remote>:` and
   `backend versioning -- <remote>:[<bucket>]` (`lsjson`
   also with `--s3-versions --b2-versions`, and `--s3-version-deleted` only
   with those, never with a version-at time: rclone would then list a file
@@ -132,7 +132,9 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   type `alias`, `rclone_alias_target` asks `backend features`, which prints
   the remote behind it and its root, and the plugin goes by that type
   (`RemoteType`). Never read it from `config show`/`config dump`: they print
-  secrets. An alias may start inside a bucket, so its first path component is
+  secrets. `config redacted` masks the ones rclone knows, no more, so
+  `rclone_remote_service` keeps a single allow-listed key (`provider`,
+  `vendor`, `drive_type`) and never logs the output. An alias may start inside a bucket, so its first path component is
   then no bucket (`RemoteType.bucket`).
 - **Empty folders**: rclone filters files by version-at but not folders (S3
   `CommonPrefixes`, any version below counts), so `drop_empty_folders`
