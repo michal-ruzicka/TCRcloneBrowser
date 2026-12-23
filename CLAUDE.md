@@ -165,7 +165,11 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   the worker never calls LogProc itself (`t_BackgroundThread`: `conn_log`
   defers). The dialog opens on every
   remote; where as-of is not offered the note says why and Close is the
-  default.
+  default. The `rclone lsl` line at the bottom (`props_command`) is only text
+  for the user, never run; paths are untrusted there, so `listing_shell_safe`
+  must hold for every part (cmd.exe and PowerShell). Whether `--config` is
+  needed is worked out in `config_to_name`: `rclone config paths` would create
+  `%APPDATA%\rclone`.
 - **Remote names** are validated (`listing_remote_name_valid`): ASCII
   letters, digits, `_ . + @ -` and spaces (non-ASCII left to rclone), no
   leading `-` or space, no trailing space, so on-the-fly backends

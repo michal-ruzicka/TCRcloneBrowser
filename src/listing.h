@@ -133,6 +133,14 @@ int listing_format_details(const char* json, size_t len, char* out, size_t cap);
 /* `rclone size --json`: {"count":n,"bytes":n,"sizeless":n}; 0 when the output is not that */
 int listing_parse_size(const char* json, size_t len, uint64_t* count, uint64_t* bytes, uint64_t* sizeless);
 
+/*
+ * 1 when the UTF-8 text `s` means only itself between double quotes on a command line, both of
+ * cmd.exe and of PowerShell: no quote (PowerShell takes the typographic ones too), no variable or
+ * command substitution ('%', '$', '`') and nothing that hides or fakes text (as in the details).
+ * File names come from whoever stored the files, and the user pastes the command.
+ */
+int listing_shell_safe(const char* s);
+
 /* `rclone about --json`: what the remote tells of its space, each LISTING_SIZE_UNKNOWN when it does not */
 typedef struct {
     uint64_t total, used, trashed, other, free, objects;

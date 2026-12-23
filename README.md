@@ -194,7 +194,32 @@ top, the details:
   ends them; closing the dialog ends them too.
 
 Below follows the remote [as of an earlier time](#earlier-versions-altenter),
-where it is offered; elsewhere the dialog says why not.
+where it is offered; elsewhere the dialog says why not. `Copy path` copies
+the path of that folder in Total Commander.
+
+At the bottom stands **the item on the rclone command line**, to paste into a
+terminal with `Copy command`:
+
+```
+rclone --config "C:\Users\me\demo.conf" lsl "s3_demo:demo-bucket/demo-dir" --s3-versions --max-depth 1
+```
+
+- `--config` is left out when rclone finds the file by itself:
+  `%APPDATA%\rclone\rclone.conf`, unless `RCLONE_CONFIG` is set or an
+  `rclone.conf` lies next to the plugin's `rclone.exe`.
+- A folder on S3 or B2 gets `--s3-versions` or `--b2-versions`; a file does
+  not, because rclone lists no earlier versions for the path of a single file.
+  Inside a folder as of a time, on a version and on a deleted file the command
+  has that time instead (`--s3-version-at`, `--b2-version-at`).
+- A folder gets `--max-depth 1` at the end, as the panel shows one folder at a time;
+  without it `lsl` lists everything below. `lsl` prints files only, so a folder
+  that holds just folders (the buckets of an S3 remote) comes out empty:
+  `rclone lsf` in its place names the folders too.
+- An encrypted configuration makes rclone ask for its password; the command
+  never contains one, nor your `PasswordCommand`.
+- Names come from whoever stored the files. For a path with `"`, `%`, `$`,
+  `` ` ``, a typographic double quote or an invisible character there is no
+  command: `cmd.exe` or PowerShell could run a part of it.
 
 ### Earlier Versions (`Alt+Enter`)
 
@@ -219,7 +244,7 @@ then local time by Windows' rules.
   milliseconds `2026-12-01 14:30:05.250`, and optionally a zone: `+01:00`,
   `-0500`, `Z`; without one it is local time), and it shows the folder that
   holds them. **`Go to folder`** (also `Enter`) has Total Commander open it,
-  **`Copy to clipboard`** copies the path (paste it above the panel's file
+  **`Copy path`** copies the path (paste it above the panel's file
   list or after `cd `). An empty time names the remote as it is now; from a
   folder as of a time, that time is proposed, else the current time.
 - The dialog says whether the bucket keeps earlier versions: for an S3
@@ -235,7 +260,7 @@ then local time by Windows' rules.
   *Properties*, so `Go to folder` uses the message other tools change its
   folders with (`WM_COPYDATA` with the `CD` command), as TCResticBrowser
   does; should a version of Total Commander not react to it, use
-  `Copy to clipboard`.
+  `Copy path`.
 
 `rclone backend versioning` *sets* a bucket's versioning when given one
 more argument. The plugin builds this command line from fixed text and the

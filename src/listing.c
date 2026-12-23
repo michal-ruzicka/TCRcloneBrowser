@@ -245,6 +245,20 @@ static int hides_text(const unsigned char* c, size_t n) {
            (cp >= 0xFFF9 && cp <= 0xFFFB) || (cp >= 0xE0000 && cp <= 0xE007F);
 }
 
+int listing_shell_safe(const char* s) {
+    if (!s) return 0;
+    size_t len = strlen(s);
+    for (size_t i = 0; i < len;) {
+        const unsigned char* c = (const unsigned char*)s + i;
+        size_t n = utf8_sequence(c, len - i);
+        if (n == 0 || hides_text(c, n)) return 0;
+        if (n == 1 && (c[0] == '"' || c[0] == '%' || c[0] == '$' || c[0] == '`')) return 0;
+        if (n == 3 && c[0] == 0xE2 && c[1] == 0x80 && c[2] >= 0x9C && c[2] <= 0x9E) return 0; /* U+201C to U+201E */
+        i += n;
+    }
+    return 1;
+}
+
 static void text_value(Text* t, const char* s) {
     size_t len = strlen(s), shown = 0;
     for (size_t i = 0; i < len;) {

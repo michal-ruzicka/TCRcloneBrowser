@@ -1703,6 +1703,9 @@ static BOOL copy_to_clipboard(HWND owner, const WCHAR* text) {
 /* Upper bound of the details text, in UTF-16 units: rclone's details and what Size and Space add */
 #define PROPS_DETAILS_CHARS (RCLONE_DETAILS_BYTES + 4096)
 
+/* A configuration file, a remote with a path of up to 1023 units, and the options */
+#define PROPS_COMMAND_CHARS (CONFIG_MAX_PATH + MAX_PATH + 1024 + 256)
+
 /*
  * A Size (`rclone size`) or Space (`rclone about`) run, on a worker thread so that the dialog stays
  * responsive and its button stops it. The worker never asks for a password: the dialog's own runs
@@ -1739,6 +1742,7 @@ typedef struct {
     BOOL as_of;                       /* The remote is offered as of a time; else `note` says why not */
     BOOL size_offered;                /* Size counts the folder `job.subpath` */
     WCHAR details[PROPS_DETAILS_CHARS];
+    WCHAR command[PROPS_COMMAND_CHARS]; /* The rclone command line listing the path; "": none offered */
     PropsJob job;
     HANDLE worker; /* The thread of a Size or Space run, NULL when none was started */
     BOOL running;
@@ -1953,9 +1957,12 @@ static void props_go_or_copy(HWND dlg, AsOfDialog* d, const WCHAR* folder, int i
  *
  * Below, the remote as of a time, where it is offered: the time typed (it has the focus, selected)
  * names the folder below; "Go to folder" (the default, also Enter) closes and has Total Commander
- * go there, "Copy to clipboard" copies the path and closes, Close (also Esc) closes. Without Total
- * Commander's window "Go to folder" is disabled and "Copy to clipboard" the default. Where it is not
+ * go there, "Copy path" copies the path and closes, Close (also Esc) closes. Without Total
+ * Commander's window "Go to folder" is disabled and "Copy path" the default. Where it is not
  * offered, the note says why and Close is the default.
+ *
+ * At the bottom the rclone command listing the path (props_command); "Copy command" copies it and
+ * closes.
  */
 static INT_PTR CALLBACK as_of_proc(HWND dlg, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (msg == WM_INITDIALOG) {
@@ -1964,6 +1971,11 @@ static INT_PTR CALLBACK as_of_proc(HWND dlg, UINT msg, WPARAM wparam, LPARAM lpa
         SetWindowTextW(dlg, d->title);
         SendDlgItemMessageW(dlg, IDC_PROPS_DETAILS, EM_SETLIMITTEXT, PROPS_DETAILS_CHARS * 2, 0);
         SetDlgItemTextW(dlg, IDC_PROPS_DETAILS, d->details);
+        SetDlgItemTextW(dlg, IDC_PROPS_COMMAND,
+                        d->command[0] != L'\0' ? d->command
+                                               : L"Not shown: the path has a character that a command line would not "
+                                                 L"take literally (\", %, $, ` or an invisible one).");
+        EnableWindow(GetDlgItem(dlg, IDC_PROPS_COPY_COMMAND), d->command[0] != L'\0');
         SetDlgItemTextW(dlg, IDC_AS_OF_WHAT, d->what);
         SetDlgItemTextW(dlg, IDC_AS_OF_NOTE, d->note);
         SetDlgItemTextW(dlg, IDC_AS_OF_TIME, d->initial); /* EN_CHANGE: as_of_update() */
@@ -2010,6 +2022,16 @@ static INT_PTR CALLBACK as_of_proc(HWND dlg, UINT msg, WPARAM wparam, LPARAM lpa
         }
         if (id == IDC_PROPS_DELETED) {
             props_go_or_copy(dlg, d, d->deleted, id, AS_OF_DELETED_COPIED);
+            return TRUE;
+        }
+        if (id == IDC_PROPS_COPY_COMMAND) {
+            if (d->command[0] == L'\0') return TRUE;
+            if (copy_to_clipboard(dlg, d->command)) {
+                props_end(dlg, d, id);
+            } else {
+                log_write(L"The clipboard could not be set");
+                MessageBeep(MB_ICONWARNING);
+            }
             return TRUE;
         }
         if (id == IDOK && !d->as_of) {
@@ -2138,6 +2160,97 @@ static void details_add_utf8(WCHAR* out, size_t cap, const char* text) {
     }
     out[len] = L'\0';
     free(wide);
+}
+
+/* listing_shell_safe() of UTF-16 text */
+static BOOL shell_safe(const WCHAR* text) {
+    int bytes  = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, -1, NULL, 0, NULL, NULL);
+    char* utf8 = bytes > 0 ? (char*)malloc((size_t)bytes) : NULL;
+    if (!utf8) return FALSE;
+    BOOL ok = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, -1, utf8, bytes, NULL, NULL) == bytes &&
+              listing_shell_safe(utf8);
+    free(utf8);
+    return ok;
+}
+
+/*
+ * The configuration file that `rclone` typed by the user needs to be told (--config) to read what
+ * the plugin reads, or "": it is %APPDATA%\rclone\rclone.conf, which rclone finds by itself. That is
+ * worked out here rather than asked of `rclone config paths`, which creates that folder when there
+ * is no configuration at all. rclone prefers an rclone.conf next to rclone.exe, but the user's
+ * `rclone` may be another one, and RCLONE_CONFIG (which the plugin does not pass on) changes the
+ * default: with either, the file is named even if it is the usual one.
+ */
+static DECLSPEC_NOINLINE void config_to_name(const PluginConfig* cfg, const RcloneConfigEntry* entry, WCHAR* out,
+                                             size_t cap) {
+    WCHAR usual[MAX_PATH + 32] = {0}, beside[CONFIG_MAX_PATH] = {0};
+    DWORD n = GetEnvironmentVariableW(L"APPDATA", usual, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        wcscat_s(usual, _countof(usual), L"\\rclone\\rclone.conf");
+    } else {
+        usual[0] = L'\0';
+    }
+    const WCHAR* sep = wcsrchr(cfg->rclone_path, L'\\');
+    if (sep) {
+        _snwprintf_s(beside, _countof(beside), _TRUNCATE, L"%.*ls\\rclone.conf", (int)(sep - cfg->rclone_path),
+                     cfg->rclone_path);
+    }
+    BOOL has_beside  = beside[0] != L'\0' && GetFileAttributesW(beside) != INVALID_FILE_ATTRIBUTES;
+    BOOL redirected  = GetEnvironmentVariableW(L"RCLONE_CONFIG", NULL, 0) > 1;
+    const WCHAR* used = entry->path[0] != L'\0' ? entry->path : has_beside ? beside : usual;
+    BOOL implied      = _wcsicmp(used, usual) == 0 && !has_beside && !redirected;
+    /* rclone's own file in one of the places it looks at last */
+    if (entry->path[0] == L'\0' && GetFileAttributesW(used) == INVALID_FILE_ATTRIBUTES) implied = TRUE;
+    wcsncpy_s(out, cap, implied ? L"" : used, _TRUNCATE);
+}
+
+/*
+ * The command line that lists `path` (`path_len` units, below `remote` of type `type`) in a
+ * terminal: `rclone [--config "<file>"] lsl "<remote>:<path>"` and what shows it as the panel does:
+ * the time it is shown as of (`version_at`), else, for a folder of a remote that lists versions,
+ * the option listing them (rclone lists none for the path of a single file), and last
+ * `--max-depth 1` for a folder. "" when a part of it
+ * would mean something else to a shell (listing_shell_safe), or is too long.
+ */
+static DECLSPEC_NOINLINE void props_command(const PluginConfig* cfg, const RcloneConfigEntry* entry,
+                                            const WCHAR* remote, const WCHAR* type, const WCHAR* path, size_t path_len,
+                                            BOOL folder, const WCHAR* version_at, WCHAR* out, size_t cap) {
+    BOOL s3 = wcscmp(type, L"s3") == 0, b2 = wcscmp(type, L"b2") == 0;
+    size_t len = 0;
+    out[0]     = L'\0';
+    WCHAR* config = (WCHAR*)calloc(CONFIG_MAX_PATH, sizeof(WCHAR));
+    WCHAR* target = (WCHAR*)calloc(path_len + 1, sizeof(WCHAR));
+    if (!config || !target) goto done;
+    config_to_name(cfg, entry, config, CONFIG_MAX_PATH);
+    for (size_t i = 0; i < path_len; ++i) target[i] = path[i] == L'\\' ? L'/' : path[i];
+    if (!shell_safe(config) || !shell_safe(remote) || !shell_safe(target)) goto done;
+#define PUT(...)                                                                                                       \
+    do {                                                                                                               \
+        int n_ = _snwprintf_s(out + len, cap - len, _TRUNCATE, __VA_ARGS__);                                          \
+        if (n_ < 0) {                                                                                                  \
+            out[0] = L'\0';                                                                                            \
+            goto done;                                                                                                 \
+        }                                                                                                              \
+        len += (size_t)n_;                                                                                             \
+    } while (0)
+    PUT(L"rclone ");
+    if (config[0] != L'\0') PUT(L"--config \"%ls\" ", config);
+    PUT(L"lsl \"%ls:%ls\"", remote, target);
+    if (version_at[0] != L'\0') {
+        if (!b2) PUT(L" --s3-version-at %ls", version_at); /* Another type (crypt, alias...) stores on either */
+        if (!s3) PUT(L" --b2-version-at %ls", version_at);
+    } else if (folder && (s3 || b2)) {
+        PUT(L"%ls", s3 ? L" --s3-versions" : L" --b2-versions");
+    }
+    if (wcscmp(type, L"drive") == 0) { /* The settings that decide what is there at all */
+        if (entry->drive_shared_with_me) PUT(L" --drive-shared-with-me");
+        if (entry->drive_trashed_only) PUT(L" --drive-trashed-only");
+    }
+    if (folder) PUT(L" --max-depth 1"); /* As the panel, not everything below; last, where it is easy to change */
+#undef PUT
+done:
+    free(config);
+    free(target);
 }
 
 /* The label of `ticks` in local time with its zone, to the millisecond */
@@ -2368,6 +2481,21 @@ static DECLSPEC_NOINLINE int show_as_of(HWND main_win, const WCHAR* remote_name,
                          d->rest);
         }
 
+        /* The command line: a version is its file as of the version's time, as F5 copies it */
+        WCHAR shown_at[RCLONE_VERSION_AT_CHARS] = {0};
+        size_t command_len = path_len;
+        if (is_version) {
+            while (command_len > 0 && sub[command_len - 1] != L'\\') command_len--;
+            while (command_len > 0 && sub[command_len - 1] == L'\\') command_len--;
+        }
+        if ((is_version && version.ticks != 0) || deleted_file) {
+            format_version_at(ticks, shown_at, _countof(shown_at));
+        } else {
+            wcscpy_s(shown_at, _countof(shown_at), where->version_at);
+        }
+        props_command(&cfg, entry, where->remote, pr->type, sub, command_len, folder, shown_at, d->command,
+                      _countof(d->command));
+
         /* Size and Space */
         d->size_offered   = folder && !where->deleted;
         d->job.cfg        = &cfg;
@@ -2385,12 +2513,13 @@ static DECLSPEC_NOINLINE int show_as_of(HWND main_win, const WCHAR* remote_name,
             CloseHandle(d->worker);
         }
         const WCHAR* target = shown == IDC_AS_OF_GO || shown == IDC_AS_OF_COPY ? d->folder
+                            : shown == IDC_PROPS_COPY_COMMAND                  ? d->command
                             : shown == IDC_PROPS_DELETED || shown == AS_OF_DELETED_COPIED ? d->deleted
                                                                                           : d->versions;
         if (shown == IDC_AS_OF_GO || shown == IDC_AS_OF_VERSIONS || shown == IDC_PROPS_DELETED) {
             BOOL asked = go_to_folder(d->total_cmd, target);
             log_write(L"Properties of %ls: %ls %ls", remote_name, asked ? L"going to" : L"could not go to", target);
-        } else if (shown == IDC_AS_OF_COPY || shown == AS_OF_VERSIONS_COPIED || shown == AS_OF_DELETED_COPIED) {
+        } else if (shown == IDC_AS_OF_COPY || shown == IDC_PROPS_COPY_COMMAND || shown == AS_OF_VERSIONS_COPIED || shown == AS_OF_DELETED_COPIED) {
             log_write(L"Properties of %ls: %ls copied to the clipboard", remote_name, target);
         } else if (shown <= 0) {
             log_write(L"Properties of %ls: the dialog could not be shown (error %lu)", remote_name, GetLastError());

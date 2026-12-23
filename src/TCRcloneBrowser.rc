@@ -23,10 +23,11 @@
  * Windows since Vista), "Go to folder" the default button. On top the details of the folder or
  * file and the buttons reading more (Size, Space) or going to its versions and deleted files;
  * below the remote as of a time: the time field has the focus, and the folder below follows what is
- * typed (as_of_proc() in main.c). The caption and the texts of IDC_PROPS_DETAILS, IDC_AS_OF_WHAT and
- * IDC_AS_OF_NOTE are set at run time.
+ * typed (as_of_proc() in main.c); at the bottom the rclone command listing the path. The caption and
+ * the texts of IDC_PROPS_DETAILS, IDC_AS_OF_WHAT, IDC_AS_OF_NOTE and IDC_PROPS_COMMAND are set at run
+ * time.
  */
-IDD_AS_OF DIALOGEX 0, 0, 320, 282
+IDD_AS_OF DIALOGEX 0, 0, 320, 323
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Properties"
 FONT 9, "Segoe UI", 400, 0, 0x1
@@ -40,11 +41,14 @@ BEGIN
     EDITTEXT        IDC_AS_OF_TIME, 7, 151, 130, 13, ES_AUTOHSCROLL
     LTEXT           "YYYY-MM-DD HH:MM:SS[.mmm] [+HH:MM]; without a zone local time; empty: as it is now", -1, 143, 150, 170, 18
     LTEXT           "", IDC_AS_OF_NOTE, 7, 172, 306, 28
-    LTEXT           "Shown in this folder:", -1, 7, 204, 306, 10
-    EDITTEXT        IDC_AS_OF_PATH, 7, 216, 306, 34, ES_MULTILINE | ES_READONLY | WS_VSCROLL
-    DEFPUSHBUTTON   "&Go to folder", IDC_AS_OF_GO, 123, 261, 56, 14
-    PUSHBUTTON      "&Copy to clipboard", IDC_AS_OF_COPY, 183, 261, 76, 14
-    PUSHBUTTON      "Close", IDCANCEL, 263, 261, 50, 14
+    LTEXT           "Shown in this folder:", -1, 7, 206, 220, 10
+    PUSHBUTTON      "&Copy path", IDC_AS_OF_COPY, 241, 202, 72, 14
+    EDITTEXT        IDC_AS_OF_PATH, 7, 218, 306, 32, ES_MULTILINE | ES_READONLY | WS_VSCROLL
+    LTEXT           "This item on the rclone command line:", -1, 7, 259, 220, 10
+    PUSHBUTTON      "Copy co&mmand", IDC_PROPS_COPY_COMMAND, 241, 255, 72, 14
+    EDITTEXT        IDC_PROPS_COMMAND, 7, 271, 306, 24, ES_MULTILINE | ES_READONLY | WS_VSCROLL
+    DEFPUSHBUTTON   "&Go to folder", IDC_AS_OF_GO, 203, 302, 56, 14
+    PUSHBUTTON      "Close", IDCANCEL, 263, 302, 50, 14
 END
 
 #ifdef _DEBUG

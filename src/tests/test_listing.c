@@ -364,6 +364,21 @@ static void test_size_about(void) {
                 "Sizes in bytes and binary units");
 }
 
+static void test_shell_safe(void) {
+    static const char* const safe[] = {"", "bucket/dir/report (1) & co's.txt", "caf\xC3\xA9/!#^;|<>.txt",
+                                       "a\xE2\x80\x99s"};
+    static const char* const unsafe[] = {"a\" & calc & \"", "%PATH%", "$(calc)", "a`b", "a\nb", "a\x7F",
+                                         "a\xE2\x80\x9Cz", "a\xE2\x80\x9Dz", "a\xE2\x80\x9Ez",
+                                         "a\xE2\x80\xAEz", "a\xE2\x80\x8Bz", "a\xFF"};
+    for (size_t i = 0; i < sizeof(safe) / sizeof(safe[0]); ++i) {
+        EXPECT_TRUE(listing_shell_safe(safe[i]) == 1, "Means itself between double quotes");
+    }
+    for (size_t i = 0; i < sizeof(unsafe) / sizeof(unsafe[0]); ++i) {
+        EXPECT_TRUE(listing_shell_safe(unsafe[i]) == 0, "A shell would interpret it, or it hides text");
+    }
+    EXPECT_TRUE(listing_shell_safe(NULL) == 0, "No text");
+}
+
 int main(void) {
     printf("Running TCRcloneBrowser listing parser tests...\n");
     test_parse_item();
@@ -375,6 +390,7 @@ int main(void) {
     test_version_split();
     test_details();
     test_size_about();
+    test_shell_safe();
     if (g_tests_failed == 0) {
         printf("[PASS] All %d assertions succeeded.\n", g_tests_run);
         return 0;

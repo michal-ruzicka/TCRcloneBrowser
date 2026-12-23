@@ -472,8 +472,8 @@ static int execute(const Plugin* p, WCHAR* remote, const WCHAR* verb) {
 typedef struct {
     const WCHAR* caption;
     const WCHAR* time; /* NULL: as proposed */
-    WORD button;       /* IDCANCEL ("Close"), 1002 ("Copy to clipboard"), 1003 ("Go to folder"), 1007 ("File
-                          versions") or 1011 ("Deleted files") */
+    WORD button;       /* IDCANCEL ("Close"), 1002 ("Copy path"), 1003 ("Go to folder"), 1007 ("File
+                          versions"), 1011 ("Deleted files") or 1013 ("Copy command") */
     HANDLE returned; /* Set once FsExecuteFileW returned: no dialog to wait for any more */
     WORD steps[4];               /* Pressed first, in turn ("Size" 1009, "Space" 1010), each then waiting for... */
     const WCHAR* steps_wait[4];  /* ...this text in the details (up to 15 s); cleared after each dialog */
@@ -483,6 +483,8 @@ typedef struct {
     WCHAR initial[64];
     WCHAR path[MAX_PATH * 2];
     WCHAR note[640];
+    WCHAR command[2048]; /* The rclone command line */
+    BOOL command_enabled;
     int default_id, focus_id; /* Control IDs, 0 when unknown */
 } DialogAnswer;
 
@@ -502,6 +504,8 @@ static DWORD WINAPI answer_dialog(LPVOID param) {
             if (a->time) SetDlgItemTextW(dlg, 1004, a->time);
             a->found      = GetDlgItemTextW(dlg, 1001, a->path, _countof(a->path)) > 0;
             GetDlgItemTextW(dlg, 1006, a->note, _countof(a->note));
+            GetDlgItemTextW(dlg, 1012, a->command, _countof(a->command));
+            a->command_enabled = IsWindowEnabled(GetDlgItem(dlg, 1013));
             a->go_enabled = IsWindowEnabled(GetDlgItem(dlg, 1003));
             a->versions_enabled = IsWindowEnabled(GetDlgItem(dlg, 1007));
             a->deleted_enabled  = IsWindowEnabled(GetDlgItem(dlg, 1011));
@@ -585,7 +589,8 @@ static int properties_with_dialog(const Plugin* p, HWND main_win, const WCHAR* r
     wcscpy_s(name, _countof(name), remote);
     a->shown = a->found = a->go_enabled = a->versions_enabled = FALSE;
     a->deleted_enabled = a->size_enabled = a->time_enabled = FALSE;
-    a->initial[0] = a->path[0] = a->note[0] = a->details[0] = L'\0';
+    a->initial[0] = a->path[0] = a->note[0] = a->details[0] = a->command[0] = L'\0';
+    a->command_enabled = FALSE;
     a->default_id = a->focus_id = 0;
     a->stuck    = FALSE;
     a->returned = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -604,6 +609,15 @@ static int properties_with_dialog(const Plugin* p, HWND main_win, const WCHAR* r
     memset(a->steps, 0, sizeof(a->steps));
     for (size_t i = 0; i < _countof(a->steps_wait); ++i) a->steps_wait[i] = NULL; /* memset: MSVC C4090 */
     return rc;
+}
+
+/* TRUE when the dialog showed `rclone --config "<dir>\plain.conf" <rest>` */
+static BOOL command_is(const DialogAnswer* a, const WCHAR* dir, const WCHAR* rest) {
+    WCHAR expected[1024];
+    swprintf_s(expected, _countof(expected), L"rclone --config \"%ls\\plain.conf\" %ls", dir, rest);
+    BOOL same = a->command_enabled && wcscmp(a->command, expected) == 0;
+    if (!same) printf("  command line: %ls\n  expected:     %ls\n", a->command, expected);
+    return same;
 }
 
 /* The clipboard's text into `out` ("" when it holds none); `set` non-NULL: puts that there first */
@@ -1304,6 +1318,59 @@ static void local_label(const SYSTEMTIME* utc, BOOL typed, BOOL ms, WCHAR* out, 
                local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute, local.wSecond, fraction, zone);
 }
 
+/* The rclone command line at the bottom of the properties dialog (a remote of type local) */
+static void fake_command_line(FakeSetup* s) {
+    const Plugin* p = &s->p;
+    static DialogAnswer answer;
+    static WCHAR clip[2048];
+    memset(&answer, 0, sizeof(answer));
+    answer.caption = L"fk properties";
+    answer.button  = 1013;
+    clipboard_text(L"before", clip, _countof(clip));
+    EXPECT_TRUE(properties_with_dialog(p, NULL, L"\\Plain\\fk\\dir", &answer) == FS_EXEC_OK &&
+                    command_is(&answer, s->dir, L"lsl \"fk:dir\" --max-depth 1"),
+                "The command listing a folder of a remote without versions");
+    clipboard_text(NULL, clip, _countof(clip));
+    EXPECT_TRUE(wcscmp(clip, answer.command) == 0, "...Copy command puts it on the clipboard");
+
+    answer.button = IDCANCEL;
+    EXPECT_TRUE(properties_with_dialog(p, NULL, L"\\Plain\\fk", &answer) == FS_EXEC_OK &&
+                    command_is(&answer, s->dir, L"lsl \"fk:\" --max-depth 1"),
+                "...of the remote itself");
+    static const WCHAR* const unsafe[] = {L"\\Plain\\fk\\$(calc).txt", L"\\Plain\\fk\\%PATH%",
+                                          L"\\Plain\\fk\\a`b", L"\\Plain\\fk\\a\u201D b",
+                                          L"\\Plain\\fk\\a\u202E b"};
+    for (size_t i = 0; i < _countof(unsafe); ++i) {
+        EXPECT_TRUE(properties_with_dialog(p, NULL, unsafe[i], &answer) == FS_EXEC_OK && answer.shown &&
+                        !answer.command_enabled && wcsncmp(answer.command, L"Not shown: ", 11) == 0,
+                    "No command for a name a shell would interpret");
+    }
+
+    /* The configuration file rclone finds by itself is not named, unless RCLONE_CONFIG redirects it */
+    WCHAR appdata[MAX_PATH] = {0}, path[MAX_PATH], expected[1024];
+    GetEnvironmentVariableW(L"APPDATA", appdata, _countof(appdata));
+    swprintf_s(path, _countof(path), L"%ls\\rclone", s->dir);
+    CreateDirectoryW(path, NULL);
+    wcscat_s(path, _countof(path), L"\\rclone.conf");
+    EXPECT_TRUE(write_file(path, "") &&
+                    write_utf8(s->ini, L"[Settings]\r\nRclonePath=%ls\r\n[Configs]\r\nPlain=%ls\r\n", g_fake_rclone,
+                               path),
+                "A configuration at rclone's usual place");
+    SetEnvironmentVariableW(L"APPDATA", s->dir);
+    SetEnvironmentVariableW(L"RCLONE_CONFIG", NULL);
+    EXPECT_TRUE(properties_with_dialog(p, NULL, L"\\Plain\\fk\\dir", &answer) == FS_EXEC_OK &&
+                    wcscmp(answer.command, L"rclone lsl \"fk:dir\" --max-depth 1") == 0,
+                "...is not named in the command");
+    SetEnvironmentVariableW(L"RCLONE_CONFIG", L"C:\\other.conf");
+    swprintf_s(expected, _countof(expected), L"rclone --config \"%ls\" lsl \"fk:dir\" --max-depth 1", path);
+    EXPECT_TRUE(properties_with_dialog(p, NULL, L"\\Plain\\fk\\dir", &answer) == FS_EXEC_OK &&
+                    wcscmp(answer.command, expected) == 0,
+                "...but is when RCLONE_CONFIG names another");
+    SetEnvironmentVariableW(L"RCLONE_CONFIG", NULL);
+    SetEnvironmentVariableW(L"APPDATA", appdata);
+    EXPECT_TRUE(write_fake_ini(s, L""), "The INI restored");
+}
+
 /*
  * The folder of a file's versions ("<file>\"), with the fake's folder "vers" of an S3 remote:
  * rclone's versioned names shown as "<label> <file>", copied as of their time
@@ -1379,6 +1446,7 @@ static void fake_versions(FakeSetup* s, HWND total_cmd) {
     EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk\\vers\\report.docx", &answer) == FS_EXEC_OK &&
                     answer.found && answer.versions_enabled,
                 "Alt+Enter on a file of an S3 remote: File versions offered");
+    EXPECT_TRUE(command_is(&answer, s->dir, L"lsl \"fk:vers/report.docx\""), "...and the rclone command listing it");
     pump_messages(300);
     EXPECT_TRUE(g_copydata.count == 1 && copydata_path(got, _countof(got)) &&
                     wcscmp(got, L"\\\\\\TCRcloneBrowser\\Plain\\fk\\vers\\report.docx\\") == 0,
@@ -1398,12 +1466,17 @@ static void fake_versions(FakeSetup* s, HWND total_cmd) {
     EXPECT_TRUE(properties_with_dialog(p, total_cmd, L"\\Plain\\fk\\vers", &answer) == FS_EXEC_OK && answer.found &&
                     !answer.versions_enabled,
                 "On a folder: no File versions");
+    EXPECT_TRUE(command_is(&answer, s->dir, L"lsl \"fk:vers\" --s3-versions --max-depth 1"),
+                "...the command lists the earlier versions too");
     EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\vers\\report.docx", names, _countof(names), NULL) == 4,
                 "The versions listed");
     swprintf_s(path, _countof(path), L"\\Plain\\fk\\vers\\report.docx\\%ls report.docx", newer);
     EXPECT_TRUE(properties_with_dialog(p, total_cmd, path, &answer) == FS_EXEC_OK && answer.found &&
                     !answer.versions_enabled && wcscmp(answer.initial, typed) == 0,
                 "Alt+Enter on a version: its time proposed, to the millisecond and with the zone");
+    EXPECT_TRUE(command_is(&answer, s->dir,
+                           L"lsl \"fk:vers/report.docx\" --s3-version-at 2026-12-01T12:00:00.250999999Z"),
+                "...the command lists the file as of the version's time");
     swprintf_s(expected, _countof(expected), L"\\\\\\TCRcloneBrowser\\Plain\\fk [%ls]\\vers\\", folder_label);
     EXPECT_TRUE(wcscmp(answer.path, expected) == 0, "...the file's folder as of then");
     EXPECT_TRUE(list_names(p, expected + wcslen(L"\\\\\\TCRcloneBrowser"), names, _countof(names), NULL) == 2 &&
@@ -1423,6 +1496,8 @@ static void fake_versions(FakeSetup* s, HWND total_cmd) {
                     wcscmp(answer.initial, before_marker) == 0 &&
                     wcsstr(answer.details, L"Deletion marker: the file was deleted at ") != NULL,
                 "Alt+Enter on it: the moment before the deletion proposed");
+    EXPECT_TRUE(wcsstr(answer.command, L"lsl \"fk:vers/report.docx\" --s3-version-at 2026-") != NULL,
+                "...and used in the command");
 
     /* The details of a file of an S3 remote: hashes too */
     int details_runs = count_in_file(s->rclone_log, "|lsjson|--stat|--metadata|--hash|--|fk:vers/report.docx\n");
@@ -1482,6 +1557,9 @@ static void fake_versions(FakeSetup* s, HWND total_cmd) {
                     wcsstr(answer.details, L"Deleted file fk:vers\\gone.txt\r\nDeleted: 2026-11-15 ") &&
                     wcsncmp(answer.initial, L"2026-11-01 ", 11) == 0,
                 "Alt+Enter on it: when it was deleted, the time of its last version proposed");
+    EXPECT_TRUE(command_is(&answer, s->dir,
+                           L"lsl \"fk:vers/gone.txt\" --s3-version-at 2026-11-01T08:00:00.000999999Z"),
+                "...and used in the command");
     pump_messages(300);
     EXPECT_TRUE(g_copydata.count == 1 && copydata_path(got, _countof(got)) &&
                     wcscmp(got, L"\\\\\\TCRcloneBrowser\\Plain\\fk\\vers\\gone.txt\\") == 0,
@@ -1591,6 +1669,7 @@ static void fake_as_of(FakeSetup* s) {
                 "On a file: its details, no hashes from a local disk; closed while Space runs");
     EXPECT_TRUE(count_in_file(s->rclone_log, "|lsjson|--stat|--metadata|--|fk:dir/a.txt\n") == 1,
                 "...read with lsjson --stat --metadata");
+    fake_command_line(s);
     reset_callbacks(1);
     EXPECT_TRUE(list_names(p, L"\\Plain\\fk [deleted]\\vers", names, _countof(names), &error) == -1 &&
                     error == ERROR_PATH_NOT_FOUND && g_e2e_msg_dialogs == 1 &&
@@ -1645,6 +1724,10 @@ static void fake_as_of(FakeSetup* s) {
                     wcsncmp(answer.initial, L"2026-12-01 12:00:00", 19) == 0 && wcscmp(answer.initial + 19, zone_typed) == 0 &&
                     wcscmp(answer.path, L"\\\\\\TCRcloneBrowser\\Plain\\fk\\ver-on\\") == 0,
                 "From a folder as of a time: that time proposed; emptied, the remote as it is now");
+    EXPECT_TRUE(wcsstr(answer.command, L"lsl \"fk:ver-on\" --s3-version-at 2026-") != NULL &&
+                    wcsstr(answer.command, L"Z --max-depth 1") != NULL &&
+                    !wcsstr(answer.command, L"--s3-versions"),
+                "...the command with that time instead of the versions");
     EXPECT_TRUE(list_names(p, L"\\Plain\\fk [2026-12-01 12.00.00]\\dir", names, _countof(names), NULL) == 5,
                 "A folder of an S3 remote as of a time");
     snprintf(expected_run, sizeof(expected_run), "|%slsjson|--no-mimetype|--|fk:dir\n", rclone_time);
@@ -1664,7 +1747,7 @@ static void fake_as_of(FakeSetup* s) {
     clipboard_text(L"before", clip, _countof(clip));
     EXPECT_TRUE(properties_with_dialog(p, NULL, L"\\Enc\\fk\\dir", &answer) == FS_EXEC_OK && answer.found &&
                     wcsstr(answer.note, L"type 'local'") && answer.default_id == 1002 && !answer.go_enabled,
-                "[Config: Enc] VersionAt=fk: the dialog; without Total Commander's window Copy to clipboard");
+                "[Config: Enc] VersionAt=fk: the dialog; without Total Commander's window Copy path");
     clipboard_text(NULL, clip, _countof(clip));
     swprintf_s(expected, _countof(expected), L"\\\\\\TCRcloneBrowser\\Enc\\fk [2026-12-01 12.00.00%ls]\\dir\\", zone);
     EXPECT_TRUE(wcscmp(answer.path, expected) == 0 && wcscmp(clip, expected) == 0, "...puts the folder there");
