@@ -1728,6 +1728,53 @@ RcloneResult rclone_remote_type(
     return res;
 }
 
+RcloneResult rclone_alias_target(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const RcloneExecOptions* options,
+    const WCHAR* remote,
+    WCHAR* out_type,
+    WCHAR* out_bucket,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+) {
+    if (out_error_msg && err_capacity > 0) out_error_msg[0] = L'\0';
+    if (!rclone_exe || !access || !remote || !out_type || !out_bucket) return RCLONE_ERR_INVALID_ARG;
+    out_type[0] = out_bucket[0] = L'\0';
+    RcloneResult res = RCLONE_OK;
+    WCHAR* target    = remote_argument(remote, L"", &res);
+    if (!target) return res;
+    WCHAR args[MAX_PATH * 2 + 64];
+    int n = _snwprintf_s(args, _countof(args), _TRUNCATE, L"backend features -- %ls", target);
+    free(target);
+    if (n < 0) return RCLONE_ERR_INVALID_ARG;
+    RcloneCommandOutput cmd_out;
+    res = run_and_check(rclone_exe, access, args, options, &cmd_out, out_error_msg, err_capacity);
+    if (res != RCLONE_OK) return res;
+    char name[LISTING_NAME_BYTES], bucket[LISTING_NAME_BYTES];
+    BOOL ok = listing_parse_features(cmd_out.output, cmd_out.length, name, sizeof(name), bucket, sizeof(bucket));
+    rclone_free_command_output(&cmd_out);
+    if (ok && bucket[0] != '\0' &&
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bucket, -1, out_bucket, MAX_PATH) <= 0) {
+        out_bucket[0] = L'\0';
+    }
+    if (ok && name[0] == ':') { /* On the fly: named after its type */
+        if (copy_word(name + 1, strlen(name + 1), is_type_char, out_type)) return RCLONE_OK;
+        ok = FALSE;
+    }
+    WCHAR wide[MAX_PATH];
+    if (ok && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, wide, _countof(wide)) > 0) {
+        res = rclone_remote_type(rclone_exe, access, options, wide, out_type, out_error_msg, err_capacity);
+    } else {
+        res = RCLONE_ERR_JSON_PARSE;
+        if (out_error_msg && err_capacity > 0) {
+            wcsncpy_s(out_error_msg, err_capacity, L"rclone did not tell what the alias leads to.", _TRUNCATE);
+        }
+    }
+    if (res != RCLONE_OK) out_type[0] = out_bucket[0] = L'\0';
+    return res;
+}
+
 RcloneResult rclone_bucket_versioning(
     const WCHAR* rclone_exe,
     const RcloneAccess* access,
@@ -1739,11 +1786,13 @@ RcloneResult rclone_bucket_versioning(
     size_t err_capacity
 ) {
     if (out_error_msg && err_capacity > 0) out_error_msg[0] = L'\0';
-    if (!rclone_exe || !access || !remote || !bucket || !out_status) return RCLONE_ERR_INVALID_ARG;
+    if (!rclone_exe || !access || !remote || !out_status) return RCLONE_ERR_INVALID_ARG;
     out_status[0] = L'\0';
-    if (bucket[0] == L'\0' || wcschr(bucket, L'\\') != NULL || wcslen(bucket) >= MAX_PATH) return RCLONE_ERR_INVALID_ARG;
-    WCHAR subpath[MAX_PATH + 1];
-    _snwprintf_s(subpath, _countof(subpath), _TRUNCATE, L"\\%ls", bucket);
+    if (bucket && (bucket[0] == L'\0' || wcschr(bucket, L'\\') != NULL || wcslen(bucket) >= MAX_PATH)) {
+        return RCLONE_ERR_INVALID_ARG;
+    }
+    WCHAR subpath[MAX_PATH + 1] = {0};
+    if (bucket) _snwprintf_s(subpath, _countof(subpath), _TRUNCATE, L"\\%ls", bucket);
     RcloneResult res = RCLONE_OK;
     WCHAR* target    = remote_argument(remote, subpath, &res);
     if (!target) return res;

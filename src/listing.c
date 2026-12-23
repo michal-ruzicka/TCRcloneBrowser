@@ -414,6 +414,31 @@ int listing_parse_size(const char* json, size_t len, uint64_t* count, uint64_t* 
     return 1;
 }
 
+int listing_parse_features(const char* json, size_t len, char* name, size_t name_cap, char* bucket, size_t bucket_cap) {
+    if (!json || !name || !bucket || name_cap == 0 || bucket_cap == 0) return 0;
+    name[0] = bucket[0] = '\0';
+    JsonDoc* doc = json_parse(json, len);
+    if (!doc) return 0;
+    const JsonValue* root = json_root(doc);
+    int is_object    = root->type == JSON_OBJECT;
+    const char* n    = is_object ? json_string(json_object_get(root, "Name")) : NULL;
+    const char* path = is_object ? json_string(json_object_get(root, "Root")) : NULL;
+    size_t n_len     = n ? strcspn(n, "{") : 0;
+    int ok           = n_len > 0 && n_len < name_cap && path != NULL;
+    if (ok) {
+        memcpy(name, n, n_len);
+        name[n_len] = '\0';
+        while (*path == '/') path++;
+        size_t b_len = strcspn(path, "/");
+        if (b_len < bucket_cap) {
+            memcpy(bucket, path, b_len);
+            bucket[b_len] = '\0';
+        }
+    }
+    json_free(doc);
+    return ok;
+}
+
 int listing_parse_about(const char* json, size_t len, ListingAbout* out) {
     if (!json || !out) return 0;
     static const char* const names[] = {"total", "used", "trashed", "other", "free", "objects"};

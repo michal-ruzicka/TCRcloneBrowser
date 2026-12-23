@@ -134,6 +134,15 @@ int listing_format_details(const char* json, size_t len, char* out, size_t cap);
 int listing_parse_size(const char* json, size_t len, uint64_t* count, uint64_t* bytes, uint64_t* sizeless);
 
 /*
+ * Reads `rclone backend features` output: which remote an alias leads to. `name` gets its "Name"
+ * as the configuration knows it, without the "{...}" rclone adds for options overridden in a
+ * connection string (":s3" for a remote defined on the fly), and `bucket` the first component of
+ * its "Root", a bucket on S3 and B2; "" for none or one of `bucket_cap` bytes or more. 0, and both
+ * "", when it is not that output or the name does not fit.
+ */
+int listing_parse_features(const char* json, size_t len, char* name, size_t name_cap, char* bucket, size_t bucket_cap);
+
+/*
  * 1 when the UTF-8 text `s` means only itself between double quotes on a command line, both of
  * cmd.exe and of PowerShell: no quote (PowerShell takes the typographic ones too), no variable or
  * command substitution ('%', '$', '`') and nothing that hides or fakes text (as in the details).

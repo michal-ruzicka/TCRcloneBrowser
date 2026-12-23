@@ -253,9 +253,10 @@ then local time by Windows' rules.
   less what was added since.
 - Browse, view (`F3`) and copy (`F5`) there as anywhere else; rclone itself
   refuses to change anything in this mode.
-- Offered by default for remotes of type `s3` and `b2`. `VersionAt=` in
-  `[Config: <alias>]` names the remotes instead, of any type (a `crypt` or
-  `alias` remote over S3), or `no` for none (see [Configuration](#configuration)).
+- Offered by default for remotes of type `s3` and `b2`, and for an `alias`
+  that leads to one (rclone tells: `rclone backend features`). `VersionAt=` in
+  `[Config: <alias>]` names the remotes instead, of any type (a `crypt` remote
+  over S3), or `no` for none (see [Configuration](#configuration)).
 - Total Commander does not let a plugin change the panel's folder from
   *Properties*, so `Go to folder` uses the message other tools change its
   folders with (`WM_COPYDATA` with the `CD` command), as TCResticBrowser
@@ -517,8 +518,9 @@ The sample file explains every setting in detail.
   `rclone cat` of a folder would write all the files below it into one.
 - Every rclone command the plugin runs only reads: `version`,
   `listremotes`, `lsjson` (with `--stat`, `--metadata`, `--hash`, and the
-  S3/B2 options that list versions or show a time), `cat`, `size`, `about`
-  and `backend versioning` with nothing after the bucket. Each command line
+  S3/B2 options that list versions or show a time), `cat`, `size`, `about`,
+  `backend features` (what an alias leads to) and `backend versioning` with
+  nothing after the bucket. Each command line
   is built from fixed text in one place (`rclone_cli.c`); the settings
   only switch a fixed list of options and never add one of their own.
 - rclone runs hidden, in a job object that ends it and everything it started

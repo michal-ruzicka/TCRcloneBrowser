@@ -7,8 +7,9 @@
  * Runs rclone.exe for the plugin: the only code that starts it. Every command is one of a fixed
  * set that reads and never writes a remote (rclone_read_version, rclone_list_remotes,
  * rclone_remote_type, rclone_list_folder, rclone_list_versions, rclone_stat, rclone_stat_details,
- * rclone_size, rclone_about, rclone_bucket_versioning, rclone_copy_file); no function takes rclone arguments from its caller, so nothing in the plugin
- * can make rclone change a remote.
+ * rclone_size, rclone_about, rclone_alias_target, rclone_bucket_versioning, rclone_copy_file); no
+ * function takes rclone arguments from its caller, so nothing in the plugin can make rclone change
+ * a remote.
  */
 
 typedef enum {
@@ -206,7 +207,26 @@ RcloneResult rclone_remote_type(
 );
 
 /*
- * Reads whether the S3 bucket `bucket` (one path component) of `remote` keeps earlier versions:
+ * What an alias remote leads to: `rclone backend features -- <remote>:` connects to it and prints
+ * the remote behind it, through further aliases too (alias.go returns that remote's own Fs), and
+ * its features. It changes nothing and, unlike `config show` or `config dump`, prints no secret.
+ * `out_type` (RCLONE_WORD_CHARS) gets that remote's type, `out_bucket` (MAX_PATH) the bucket or
+ * first folder the alias starts in, "" for none.
+ */
+RcloneResult rclone_alias_target(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const RcloneExecOptions* options,
+    const WCHAR* remote,
+    WCHAR* out_type,
+    WCHAR* out_bucket,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+);
+
+/*
+ * Reads whether the S3 bucket `bucket` (one path component; NULL: the one the alias `remote` starts
+ * in, the path is then only "<remote>:") of `remote` keeps earlier versions:
  * `rclone backend versioning -- <remote>:<bucket>`, with nothing after it. The same backend command
  * *sets* versioning when given one more argument (rclone 1.75.1, setGetVersioning: writes only with
  * exactly one), which is why the command line is fixed here and nothing is ever appended. The

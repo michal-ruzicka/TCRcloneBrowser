@@ -1318,6 +1318,53 @@ static void local_label(const SYSTEMTIME* utc, BOOL typed, BOOL ms, WCHAR* out, 
                local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute, local.wSecond, fraction, zone);
 }
 
+/* An alias of an S3 remote is treated as S3; what it leads to is asked once, with `backend features` */
+static void fake_alias(FakeSetup* s) {
+    const Plugin* p = &s->p;
+    static DialogAnswer answer;
+    WCHAR names[2048], root[] = L"\\";
+    static const char asked[] = "|backend|features|--|fk:\n";
+    memset(&answer, 0, sizeof(answer));
+    answer.caption = L"fk properties";
+    answer.button  = IDCANCEL;
+    SetEnvironmentVariableW(L"FAKE_RCLONE_F_TYPE", L"alias");
+    SetEnvironmentVariableW(L"FAKE_RCLONE_F_BEHIND", L":s3{abcde}");
+    EXPECT_TRUE(s->p.disconnect_w(root) || TRUE, "Remembered types dropped");
+    reset_callbacks(1);
+    int runs = count_in_file(s->rclone_log, asked);
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\vers", names, _countof(names), NULL) == 2 &&
+                    list_names(p, L"\\Plain\\fk\\vers\\report.docx\\", names, _countof(names), NULL) == 4 &&
+                    wcsstr(names, L"(deleted) report.docx"),
+                "Through an alias of an S3 remote: a file's versions, with the deletion marker");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [deleted]\\vers", names, _countof(names), NULL) >= 1 &&
+                    wcsstr(names, L"gone.txt|"),
+                "...the deleted files");
+    EXPECT_TRUE(properties_with_dialog(p, NULL, L"\\Plain\\fk\\vers", &answer) == FS_EXEC_OK && answer.time_enabled &&
+                    answer.deleted_enabled && wcsstr(answer.note, L"Bucket 'demo-bucket' keeps earlier versions") &&
+                    command_is(&answer, s->dir, L"lsl \"fk:vers\" --s3-versions --max-depth 1"),
+                "...as of a time; the note names the bucket the alias starts in, not the folder");
+    EXPECT_TRUE(count_in_file(s->rclone_log, "|backend|versioning|--|fk:\n") == 1,
+                "...whose versioning is read, nothing after the path");
+    EXPECT_TRUE(properties_with_dialog(p, NULL, L"\\Plain\\fk", &answer) == FS_EXEC_OK &&
+                    wcsstr(answer.details, L"Remote fk, an alias of a remote of type s3\r\n") &&
+                    wcsstr(answer.note, L"Bucket 'demo-bucket'"),
+                "...also at its root");
+    EXPECT_TRUE(count_in_file(s->rclone_log, asked) == runs + 1, "What the alias leads to is asked once");
+
+    SetEnvironmentVariableW(L"FAKE_RCLONE_F_BEHIND", L"My Drive");
+    EXPECT_TRUE(s->p.disconnect_w(root) || TRUE, "Remembered types dropped");
+    EXPECT_TRUE(properties_with_dialog(p, NULL, L"\\Plain\\fk", &answer) == FS_EXEC_OK && !answer.time_enabled &&
+                    wcsstr(answer.details, L"an alias of a remote of type drive\r\n"),
+                "An alias of a configured remote of another type: not offered as of a time");
+    SetEnvironmentVariableW(L"FAKE_RCLONE_F_BEHIND", NULL);
+    EXPECT_TRUE(s->p.disconnect_w(root) || TRUE, "Remembered types dropped");
+    EXPECT_TRUE(properties_with_dialog(p, NULL, L"\\Plain\\fk\\dir", &answer) == FS_EXEC_OK && !answer.time_enabled &&
+                    wcsstr(answer.note, L"'alias'"),
+                "An alias rclone cannot open: shown, without versions");
+    SetEnvironmentVariableW(L"FAKE_RCLONE_F_TYPE", NULL);
+    EXPECT_TRUE(s->p.disconnect_w(root) || TRUE, "Remembered types dropped");
+}
+
 /* The rclone command line at the bottom of the properties dialog (a remote of type local) */
 static void fake_command_line(FakeSetup* s) {
     const Plugin* p = &s->p;
@@ -1772,7 +1819,8 @@ static void test_fake_rclone(void) {
     EXPECT_TRUE(fake_setup(&s, L"rclone_dll_fake"), "Set up the plugin with the fake rclone");
     fake_browse_and_copy(&s);
     fake_encrypted(&s);
-    fake_as_of(&s); /* Last: its Disconnects add to the connection log the others count */
+    fake_as_of(&s); /* These last: their Disconnects add to the connection log the others count */
+    fake_alias(&s);
     fake_teardown(&s);
 }
 

@@ -104,6 +104,13 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     }
     uint64_t count = 0, bytes = 0, sizeless = 0;
     (void)listing_parse_size(text, size, &count, &bytes, &sizeless);
+    char remote[64], bucket[16];
+    if (!listing_parse_features(text, size, remote, sizeof(remote), bucket, sizeof(bucket))) {
+        CHECK(remote[0] == '\0' && bucket[0] == '\0');
+    } else {
+        CHECK(remote[0] != '\0' && strlen(remote) < sizeof(remote) && strlen(bucket) < sizeof(bucket));
+        CHECK(!strchr(remote, '{') && !strchr(bucket, '/'));
+    }
     ListingAbout about;
     if (!listing_parse_about(text, size, &about)) CHECK(about.total == LISTING_SIZE_UNKNOWN);
 

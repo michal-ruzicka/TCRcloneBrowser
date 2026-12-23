@@ -104,7 +104,8 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   `--use-json-log`, the subcommand, then `--` before the remote path. The
   allowed subcommands are exactly `version`, `listremotes`, `lsjson`,
   `lsjson --stat` (also `--metadata`, `--hash`), `cat`, `size --json`,
-  `about --json` and `backend versioning -- <remote>:<bucket>` (`lsjson`
+  `about --json`, `backend features -- <remote>:` and
+  `backend versioning -- <remote>:[<bucket>]` (`lsjson`
   also with `--s3-versions --b2-versions`, and `--s3-version-deleted` only
   with those, never with a version-at time: rclone would then list a file
   deleted at that time as an empty one); add none that writes or listens.
@@ -127,7 +128,12 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   RequestProc offers no buttons of the plugin's choosing), which goes there
   with `WM_COPYDATA "CD"` as in TCResticBrowser (Total Commander ignores
   `FS_EXEC_SYMLINK` from "properties"). Remote types come from
-  `listremotes --json`, cached per file and remote with the listings.
+  `listremotes --json`, cached per file and remote with the listings; for
+  type `alias`, `rclone_alias_target` asks `backend features`, which prints
+  the remote behind it and its root, and the plugin goes by that type
+  (`RemoteType`). Never read it from `config show`/`config dump`: they print
+  secrets. An alias may start inside a bucket, so its first path component is
+  then no bucket (`RemoteType.bucket`).
 - **Versions of a file**: a file's path used as a folder (`<file>\`, as in
   TCResticBrowser) lists `lsjson --s3-versions --b2-versions
   --use-server-modtime` of its folder, keeping `listing_version_of` matches

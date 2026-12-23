@@ -364,6 +364,31 @@ static void test_size_about(void) {
                 "Sizes in bytes and binary units");
 }
 
+static void test_features(void) {
+    static const struct {
+        const char *json, *name, *bucket;
+    } cases[] = {
+        {"{\"Name\":\"s3_demo\",\"Root\":\"demo-bucket/a/b\",\"Features\":{\"About\":false}}", "s3_demo", "demo-bucket"},
+        {"{\"Name\":\"s{QpXM_}\",\"Root\":\"\"}", "s", ""},
+        {"{\"Name\":\":s3{HsCM1}\",\"Root\":\"/tmp\"}", ":s3", "tmp"},
+        {"{\"Name\":\"r\",\"Root\":\"a-bucket-name-too-long\"}", "r", ""},
+    };
+    static const char* const bad[] = {"", "[]", "{\"Root\":\"b\"}", "{\"Name\":\"r\"}", "{\"Name\":1,\"Root\":\"\"}",
+                                      "{\"Name\":\"{x}\",\"Root\":\"\"}", "{\"Name\":\"longer-than-16-bytes\",\"Root\":\"\"}"};
+    char name[16], bucket[16];
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        EXPECT_TRUE(listing_parse_features(cases[i].json, strlen(cases[i].json), name, sizeof(name), bucket,
+                                           sizeof(bucket)) == 1 &&
+                        strcmp(name, cases[i].name) == 0 && strcmp(bucket, cases[i].bucket) == 0,
+                    "The remote behind an alias, and its bucket");
+    }
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        EXPECT_TRUE(listing_parse_features(bad[i], strlen(bad[i]), name, sizeof(name), bucket, sizeof(bucket)) == 0 &&
+                        name[0] == '\0' && bucket[0] == '\0',
+                    "Not what `backend features` prints");
+    }
+}
+
 static void test_shell_safe(void) {
     static const char* const safe[] = {"", "bucket/dir/report (1) & co's.txt", "caf\xC3\xA9/!#^;|<>.txt",
                                        "a\xE2\x80\x99s"};
@@ -390,6 +415,7 @@ int main(void) {
     test_version_split();
     test_details();
     test_size_about();
+    test_features();
     test_shell_safe();
     if (g_tests_failed == 0) {
         printf("[PASS] All %d assertions succeeded.\n", g_tests_run);

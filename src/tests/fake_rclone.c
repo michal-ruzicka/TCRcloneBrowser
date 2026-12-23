@@ -10,7 +10,8 @@
  * every command line is appended to. FAKE_RCLONE_F_TYPE sets the type listremotes gives "fk" (local).
  * `backend versioning -- fk:<bucket>` prints "Enabled" for bucket ver-on, "Unversioned" for ver-off
  * and fails for any other; with anything after the target (what would set versioning) it prints
- * VERSIONING SET and fails, so that a test sees it.
+ * VERSIONING SET and fails, so that a test sees it. With "fk" of type alias, `backend features -- fk:`
+ * names FAKE_RCLONE_F_BEHIND as the remote behind it, starting in demo-bucket/dir; fails without one.
  *
  * The folder "vers" holds report.docx and other.txt; with --s3-versions it lists their earlier
  * versions as rclone names them (report-v2026-12-01-120000-250.docx) and a folder named like one.
@@ -379,12 +380,25 @@ int main(int argc, char** argv) {
         log_json("critical", "Failed to create file system for \\\"x:\\\": didn't find section in config file (\\\"x\\\")");
         return 1;
     }
+    if (strcmp(cmd, "backend") == 0 && strcmp(sub, "features") == 0) {
+        char f_type[32] = "", behind[64] = "";
+        GetEnvironmentVariableA("FAKE_RCLONE_F_TYPE", f_type, sizeof(f_type));
+        GetEnvironmentVariableA("FAKE_RCLONE_F_BEHIND", behind, sizeof(behind));
+        if (strcmp(f_type, "alias") != 0 || strcmp(target, "fk:") != 0 || after_end != 0 || behind[0] == '\0') {
+            log_json("critical", "Failed to create file system for \\\"fk:\\\": the fake leads nowhere");
+            return 1;
+        }
+        printf("{\n\t\"Name\": \"%s\",\n\t\"Root\": \"demo-bucket/dir\",\n\t\"String\": \"S3 bucket demo-bucket\",\n"
+               "\t\"Hashes\": [\n\t\t\"md5\"\n\t],\n\t\"Features\": {\n\t\t\"About\": false\n\t},\n\t\"MetadataInfo\": null\n}\n",
+               behind);
+        return 0;
+    }
     if (strcmp(cmd, "backend") == 0) {
         if (strcmp(sub, "versioning") != 0 || after_end != 0) {
             put_out("VERSIONING SET\n");
             return 9;
         }
-        if (strcmp(target, "fk:ver-on") == 0) {
+        if (strcmp(target, "fk:ver-on") == 0 || strcmp(target, "fk:") == 0) { /* "fk:": an alias to a bucket */
             put_out("\"Enabled\"\n");
             return 0;
         }
