@@ -139,12 +139,22 @@ of the release commit. Details are in
 
 ```
 \\\TCRcloneBrowser\                      one folder per configuration file
+\\\TCRcloneBrowser\<alias>.rclone-config.url   a shortcut to that file
 \\\TCRcloneBrowser\<alias>\              the remotes of that file
 \\\TCRcloneBrowser\<alias>\<remote>\...  the folders and files of a remote
 ```
 
 - **Enter** opens a folder; on a file, Total Commander copies it to a
   temporary folder and opens it.
+- **`<alias>.rclone-config.url`** is an internet shortcut to the configuration
+  file of that alias, dated as the file: `Enter` opens the file with the
+  program Windows has for it (for `.conf` it may ask which), `F5` saves the
+  shortcut, and the [TCWebView](https://github.com/michal-ruzicka/TCWebView)
+  lister plugin (newer than 1.0.0, which shows nothing for `.conf`) follows
+  it in `F3` and `Ctrl+Q`. It is listed when the file exists and holds only
+  its path. The file itself may hold passwords and
+  tokens, so mind where you open it; an encrypted one is better changed with
+  `rclone config`. After a change press `Ctrl+R` in the folders you had open.
 - **F5** copies files and whole folders, **F3** and **Ctrl+Q** show a file.
   A copy is written to a temporary file next to the target and replaces the
   target only when rclone has delivered all of it.
@@ -550,7 +560,8 @@ The sample file explains every setting in detail.
 ## External Dependencies
 
 - **Windows** - the plugin imports only `KERNEL32.dll`, `USER32.dll` (the
-  properties dialog, the clipboard and moving the panel) and `CRYPT32.dll` (for `CryptProtectMemory`) and links the C runtime statically, so no Visual
+  properties dialog, the clipboard and moving the panel) and `CRYPT32.dll`
+  (for `CryptProtectMemory`), and links the C runtime statically, so no Visual
   C++ Redistributable is needed.
 - **[rclone](https://rclone.org)** ([github.com/rclone/rclone](https://github.com/rclone/rclone),
   MIT License) - run as an external `rclone.exe` process, never linked in.

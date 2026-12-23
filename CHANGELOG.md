@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **No rclone server.** Every listing and copy runs its own `rclone lsjson`,
   `lsjson --stat`, `listremotes --json` or `cat` process; nothing listens on
   a network port.
+- **A shortcut to each configuration file**, `<alias>.rclone-config.url`
+  beside its folder, to view or open the file from Total Commander.
 - **Several configuration files** under aliases (`[Configs]`), or the one
   rclone uses itself when none is set.
 - **Encrypted configuration files**: the password is asked for when rclone

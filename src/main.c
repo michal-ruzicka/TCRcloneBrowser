@@ -2235,15 +2235,22 @@ static BOOL shell_safe(const WCHAR* text) {
 }
 
 /*
- * The configuration file that `rclone` typed by the user needs to be told (--config) to read what
- * the plugin reads, or "": it is %APPDATA%\rclone\rclone.conf, which rclone finds by itself. That is
- * worked out here rather than asked of `rclone config paths`, which creates that folder when there
- * is no configuration at all. rclone prefers an rclone.conf next to rclone.exe, but the user's
- * `rclone` may be another one, and RCLONE_CONFIG (which the plugin does not pass on) changes the
- * default: with either, the file is named even if it is the usual one.
+ * The configuration file rclone uses for `entry`: the one given, else rclone's own - rclone.conf
+ * next to rclone.exe, before %APPDATA%\rclone\rclone.conf. The older places rclone looks at last are
+ * left out: `out` then names a file that does not exist. "" when the file given is not there.
+ *
+ * TRUE when `rclone` typed by the user finds the same file by itself: it is the one in %APPDATA%,
+ * none lies next to rclone.exe (the user's `rclone` may be another one), and RCLONE_CONFIG, which
+ * the plugin does not pass on, is not set.
+ * Worked out here rather than asked of `rclone config paths`, which creates the folder in %APPDATA%
+ * when there is no configuration at all.
  */
-static DECLSPEC_NOINLINE void config_to_name(const PluginConfig* cfg, const RcloneConfigEntry* entry, WCHAR* out,
-                                             size_t cap) {
+static DECLSPEC_NOINLINE BOOL config_file_used(const PluginConfig* cfg, const RcloneConfigEntry* entry, WCHAR* out,
+                                               size_t cap) {
+    if (entry->path[0] == L'\0' && entry->settings_error[0] != L'\0') { /* Its file was not found: not rclone's own */
+        out[0] = L'\0';
+        return FALSE;
+    }
     WCHAR usual[MAX_PATH + 32] = {0}, beside[CONFIG_MAX_PATH] = {0};
     DWORD n = GetEnvironmentVariableW(L"APPDATA", usual, MAX_PATH);
     if (n > 0 && n < MAX_PATH) {
@@ -2256,13 +2263,19 @@ static DECLSPEC_NOINLINE void config_to_name(const PluginConfig* cfg, const Rclo
         _snwprintf_s(beside, _countof(beside), _TRUNCATE, L"%.*ls\\rclone.conf", (int)(sep - cfg->rclone_path),
                      cfg->rclone_path);
     }
-    BOOL has_beside  = beside[0] != L'\0' && GetFileAttributesW(beside) != INVALID_FILE_ATTRIBUTES;
-    BOOL redirected  = GetEnvironmentVariableW(L"RCLONE_CONFIG", NULL, 0) > 1;
+    BOOL has_beside   = beside[0] != L'\0' && GetFileAttributesW(beside) != INVALID_FILE_ATTRIBUTES;
+    BOOL redirected   = GetEnvironmentVariableW(L"RCLONE_CONFIG", NULL, 0) > 1;
     const WCHAR* used = entry->path[0] != L'\0' ? entry->path : has_beside ? beside : usual;
-    BOOL implied      = _wcsicmp(used, usual) == 0 && !has_beside && !redirected;
+    wcsncpy_s(out, cap, used, _TRUNCATE);
+    return _wcsicmp(used, usual) == 0 && !has_beside && !redirected;
+}
+
+/* The configuration file the user has to tell `rclone` (--config) to read what the plugin reads; "": none */
+static void config_to_name(const PluginConfig* cfg, const RcloneConfigEntry* entry, WCHAR* out, size_t cap) {
+    BOOL implied = config_file_used(cfg, entry, out, cap);
     /* rclone's own file in one of the places it looks at last */
-    if (entry->path[0] == L'\0' && GetFileAttributesW(used) == INVALID_FILE_ATTRIBUTES) implied = TRUE;
-    wcsncpy_s(out, cap, implied ? L"" : used, _TRUNCATE);
+    if (entry->path[0] == L'\0' && GetFileAttributesW(out) == INVALID_FILE_ATTRIBUTES) implied = TRUE;
+    if (implied) out[0] = L'\0';
 }
 
 /*
@@ -2580,7 +2593,8 @@ static DECLSPEC_NOINLINE int show_as_of(HWND main_win, const WCHAR* remote_name,
         if (shown == IDC_AS_OF_GO || shown == IDC_AS_OF_VERSIONS || shown == IDC_PROPS_DELETED) {
             BOOL asked = go_to_folder(d->total_cmd, target);
             log_write(L"Properties of %ls: %ls %ls", remote_name, asked ? L"going to" : L"could not go to", target);
-        } else if (shown == IDC_AS_OF_COPY || shown == IDC_PROPS_COPY_COMMAND || shown == AS_OF_VERSIONS_COPIED || shown == AS_OF_DELETED_COPIED) {
+        } else if (shown == IDC_AS_OF_COPY || shown == IDC_PROPS_COPY_COMMAND || shown == AS_OF_VERSIONS_COPIED ||
+                   shown == AS_OF_DELETED_COPIED) {
             log_write(L"Properties of %ls: %ls copied to the clipboard", remote_name, target);
         } else if (shown <= 0) {
             log_write(L"Properties of %ls: the dialog could not be shown (error %lu)", remote_name, GetLastError());
@@ -2733,13 +2747,133 @@ static HANDLE wrap_find_items(WIN32_FIND_DATAW* items, size_t count, WIN32_FIND_
     return (HANDLE)handle;
 }
 
+/*
+ * "<alias>.rclone-config.url" at the plugin root: an internet shortcut to the alias's configuration
+ * file, made when it is listed, copied, viewed or opened. It holds the file's path only, never
+ * anything of its content. An internet shortcut rather than a .lnk: it is text, and the TCWebView
+ * lister plugin shows what it leads to.
+ */
+#define CONFIG_LINK_SUFFIX L".rclone-config.url"
+
+/* The configuration whose shortcut `name` is, NULL for none; an alias of that very name comes first */
+static const RcloneConfigEntry* config_of_link(const PluginConfig* cfg, const WCHAR* name) {
+    size_t len = wcslen(name), suffix = wcslen(CONFIG_LINK_SUFFIX);
+    if (len <= suffix || len >= MAX_PATH || _wcsicmp(name + len - suffix, CONFIG_LINK_SUFFIX) != 0 ||
+        is_forget_entry_name(name) || config_find(cfg, name)) {
+        return NULL;
+    }
+    WCHAR alias[MAX_PATH];
+    wmemcpy(alias, name, len - suffix);
+    alias[len - suffix] = L'\0';
+    return config_find(cfg, alias);
+}
+
+/* Room for a shortcut: "file:///", a path of which each unit may become three bytes as "%XX", twice */
+#define CONFIG_LINK_BYTES (CONFIG_MAX_PATH * 3 * 3 + CONFIG_MAX_PATH * 5 + 128)
+
+/*
+ * The text of an internet shortcut to the file `path`, into `out` (CONFIG_LINK_BYTES); returns its
+ * length, 0 when it cannot be written. [InternetShortcut] has the path percent-encoded as UTF-8;
+ * Windows takes such bytes for its ANSI code page, so a path with other than ASCII characters also
+ * gets the section Windows itself writes and reads first then, [InternetShortcut.W], in UTF-7.
+ */
+static size_t config_link_text(const WCHAR* path, char* out) {
+    BOOL unc = TRUE; /* file://server/share/... */
+    if (_wcsnicmp(path, L"\\\\?\\UNC\\", 8) == 0) {
+        path += 8;
+    } else if (wcsncmp(path, L"\\\\?\\", 4) == 0) {
+        path += 4;
+        unc = FALSE;
+    } else if (wcsncmp(path, L"\\\\", 2) == 0) {
+        path += 2;
+    } else {
+        unc = FALSE;
+    }
+    const char* prefix = unc ? "file://" : "file:///";
+    size_t path_chars  = wcslen(path);
+    WCHAR* wide        = (WCHAR*)calloc(path_chars * 3 + 16, sizeof(WCHAR));
+    char* utf8         = (char*)malloc(path_chars * 3 + 1);
+    size_t len = 0, w = 0;
+    BOOL ascii = TRUE;
+    if (path_chars > 0 && path_chars < CONFIG_MAX_PATH && wide && utf8 &&
+        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, utf8, (int)(path_chars * 3 + 1), NULL, NULL) > 0) {
+        len = (size_t)snprintf(out, CONFIG_LINK_BYTES, "[InternetShortcut]\r\nURL=%s", prefix);
+        for (const unsigned char* p = (const unsigned char*)utf8; *p; ++p) {
+            if (*p == '\\') {
+                out[len++] = '/';
+            } else if (*p <= 0x20 || *p >= 0x7F || strchr("%#?\"<>^`{|}", *p)) {
+                len += (size_t)snprintf(out + len, CONFIG_LINK_BYTES - len, "%%%02X", *p);
+            } else {
+                out[len++] = (char)*p;
+            }
+        }
+        for (const char* p = prefix; *p; ++p) wide[w++] = (WCHAR)*p;
+        for (const WCHAR* p = path; *p; ++p) { /* The same, the other characters as they are */
+            if (*p >= 0x7F) ascii = FALSE;
+            if (*p == L'\\') {
+                wide[w++] = L'/';
+            } else if (*p <= 0x20 || (*p < 0x7F && strchr("%#?\"<>^`{|}", (char)*p))) {
+                w += (size_t)_snwprintf_s(wide + w, 4, _TRUNCATE, L"%%%02X", (unsigned)*p);
+            } else {
+                wide[w++] = *p;
+            }
+        }
+        if (!ascii) {
+            static const char section[] = "\r\n[InternetShortcut.W]\r\nURL=";
+            memcpy(out + len, section, sizeof(section) - 1);
+            int n = WideCharToMultiByte(CP_UTF7, 0, wide, (int)w, out + len + sizeof(section) - 1,
+                                        (int)(CONFIG_LINK_BYTES - len - sizeof(section) - 2), NULL, NULL);
+            if (n > 0) len += sizeof(section) - 1 + (size_t)n;
+        }
+        out[len++] = '\r';
+        out[len++] = '\n';
+    }
+    free(wide);
+    free(utf8);
+    return len;
+}
+
+/* The shortcut of `entry` and its file's time; 0 when the file is not there (else the length, `*text` heap) */
+static size_t config_link_make(const PluginConfig* cfg, const RcloneConfigEntry* entry, char** text, FILETIME* time) {
+    WCHAR file[CONFIG_MAX_PATH];
+    WIN32_FILE_ATTRIBUTE_DATA attr;
+    *text = NULL;
+    config_file_used(cfg, entry, file, _countof(file));
+    if (file[0] == L'\0' || !GetFileAttributesExW(file, GetFileExInfoStandard, &attr)) return 0;
+    *time      = attr.ftLastWriteTime;
+    *text      = (char*)malloc(CONFIG_LINK_BYTES);
+    size_t len = *text ? config_link_text(file, *text) : 0;
+    if (len == 0) {
+        free(*text);
+        *text = NULL;
+    }
+    return len;
+}
+
+/* FsGetFileW for a configuration's shortcut; the local name was checked. Returns an FS_FILE_* code */
+static DECLSPEC_NOINLINE int copy_config_link(const WCHAR* name, const WCHAR* local, BOOL overwrite) {
+    PluginConfig cfg;
+    load_config(&cfg);
+    const RcloneConfigEntry* entry = config_of_link(&cfg, name);
+    char* text                     = NULL;
+    FILETIME time                  = {0};
+    size_t len                     = entry ? config_link_make(&cfg, entry, &text, &time) : 0;
+    int ret                        = FS_FILE_NOTFOUND;
+    if (len > 0) {
+        ret = rclone_write_local_file(local, text, len, overwrite, &time) == RCLONE_OK ? FS_FILE_OK : FS_FILE_WRITEERROR;
+    }
+    free(text);
+    config_free(&cfg);
+    return ret;
+}
+
 /* The root "\": the forget entry (while passwords are cached), then a folder per configuration */
 static HANDLE enumerate_root(WIN32_FIND_DATAW* FindData) {
     PluginConfig cfg;
     load_config(&cfg);
     log_configuration(&cfg);
     unsigned cached = cached_password_count();
-    WIN32_FIND_DATAW* items = (WIN32_FIND_DATAW*)calloc(cfg.config_count + 1, sizeof(WIN32_FIND_DATAW));
+    WIN32_FIND_DATAW* items = (WIN32_FIND_DATAW*)calloc(cfg.config_count * 2 + 1, sizeof(WIN32_FIND_DATAW));
     if (!items) {
         config_free(&cfg);
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
@@ -2761,6 +2895,20 @@ static HANDLE enumerate_root(WIN32_FIND_DATAW* FindData) {
         items[count].dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY;
         FS_SET_TIME_UNKNOWN(items[count].ftLastWriteTime);
         wcsncpy_s(items[count].cFileName, MAX_PATH, cfg.configs[i].alias, _TRUNCATE);
+        count++;
+    }
+    for (size_t i = 0; i < cfg.config_count; ++i) { /* A shortcut to each configuration file that is there */
+        WIN32_FIND_DATAW* item = &items[count];
+        char* text = NULL;
+        if (_snwprintf_s(item->cFileName, MAX_PATH, _TRUNCATE, L"%ls%ls", cfg.configs[i].alias, CONFIG_LINK_SUFFIX) < 0 ||
+            config_of_link(&cfg, item->cFileName) != &cfg.configs[i]) {
+            continue;
+        }
+        size_t len = config_link_make(&cfg, &cfg.configs[i], &text, &item->ftLastWriteTime); /* The configuration's */
+        if (len == 0) continue;
+        free(text);
+        item->dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+        item->nFileSizeLow     = (DWORD)len;
         count++;
     }
     config_free(&cfg);
@@ -3214,6 +3362,7 @@ static int show_config_properties(const WCHAR* alias) {
     PluginConfig cfg;
     load_config(&cfg);
     const RcloneConfigEntry* e = config_find(&cfg, alias);
+    if (!e) e = config_of_link(&cfg, alias);
     if (!e || !g_RequestProc) {
         config_free(&cfg);
         return FS_EXEC_OK;
@@ -3474,7 +3623,8 @@ int __stdcall FsGetFileW(WCHAR* RemoteName, WCHAR* LocalName, int CopyFlags, Rem
     if (ri != NULL && (ri->Attr & FILE_ATTRIBUTE_DIRECTORY) != 0) return FS_FILE_NOTSUPPORTED;
 
     WfxParsedPath where;
-    if (!parse_wfx_path(RemoteName, &where) || where.level != WFX_PATH_REMOTE || !last_component(where.subpath)) {
+    if (!parse_wfx_path(RemoteName, &where) ||
+        (where.level != WFX_PATH_CONFIG && (where.level != WFX_PATH_REMOTE || !last_component(where.subpath)))) {
         return FS_FILE_NOTFOUND;
     }
 
@@ -3493,6 +3643,9 @@ int __stdcall FsGetFileW(WCHAR* RemoteName, WCHAR* LocalName, int CopyFlags, Rem
     if (local_attr != INVALID_FILE_ATTRIBUTES) {
         if ((local_attr & FILE_ATTRIBUTE_DIRECTORY) != 0) return FS_FILE_WRITEERROR;
         if ((CopyFlags & FS_COPYFLAGS_OVERWRITE) == 0) return FS_FILE_EXISTS;
+    }
+    if (where.level == WFX_PATH_CONFIG) {
+        return copy_config_link(where.alias, LocalName, (CopyFlags & FS_COPYFLAGS_OVERWRITE) != 0);
     }
 
     PluginConfig cfg;

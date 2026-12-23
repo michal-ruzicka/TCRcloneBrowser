@@ -279,7 +279,7 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   `setup-build-environment-example.cmd` - bump them together.
 - MSVC: `/W4 /WX /we4013 /permissive- /GS /utf-8 /Brepro`,
   `/experimental:deterministic`, `/pathmap`, linker `/BREPRO /DYNAMICBASE
-  /NXCOMPAT`, static CRT. Imports only `KERNEL32.dll`, `USER32.dll` (the
+  /NXCOMPAT`, static CRT. Imports only (tested) `KERNEL32.dll`, `USER32.dll` (the
   dialog) and `CRYPT32.dll`;
   CMake replaces the default import list with `kernel32.lib`, so name every
   other library on the target that needs it. Keep functions below the 16 KB

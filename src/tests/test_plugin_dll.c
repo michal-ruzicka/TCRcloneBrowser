@@ -695,6 +695,10 @@ static void test_primary_ini_next_to_dll(void) {
     EXPECT_TRUE((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0, "Alias is a directory");
     EXPECT_TRUE(p.find_next_w(h, &fd), "Second alias available");
     EXPECT_WSTR_EQ(fd.cFileName, L"Beta", "Second alias");
+    EXPECT_TRUE(p.find_next_w(h, &fd) && wcscmp(fd.cFileName, L"Alpha.rclone-config.url") == 0 &&
+                    (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 && p.find_next_w(h, &fd) &&
+                    wcscmp(fd.cFileName, L"Beta.rclone-config.url") == 0,
+                "Then a shortcut to each configuration file");
     EXPECT_TRUE(!p.find_next_w(h, &fd), "End of list");
     EXPECT_TRUE(p.find_close(h) == 0, "FsFindClose returns 0");
 
@@ -767,18 +771,18 @@ static void test_user_ini_overrides_plugin_ini(void) {
 
     /* An INI next to the DLL is used while there is no per-user one */
     EXPECT_TRUE(write_file(plug_ini, "[Configs]\r\nShipped=x.conf\r\n"), "Write plugin-directory INI");
-    EXPECT_TRUE(list_names(&p, L"\\", names, _countof(names), NULL) == 1 && wcscmp(names, L"Shipped|") == 0,
+    EXPECT_TRUE(list_names(&p, L"\\", names, _countof(names), NULL) == 2 && wcscmp(names, L"Shipped|Shipped.rclone-config.url|") == 0,
                 "Alias from the plugin-directory INI");
 
     /* A per-user INI appearing later takes over in full on the next listing, without a reload */
     EXPECT_TRUE(write_file(user_ini, "[Configs]\r\nPersonal=x.conf\r\n"), "Write per-user INI");
-    EXPECT_TRUE(list_names(&p, L"\\", names, _countof(names), NULL) == 1 && wcscmp(names, L"Personal|") == 0,
+    EXPECT_TRUE(list_names(&p, L"\\", names, _countof(names), NULL) == 2 && wcscmp(names, L"Personal|Personal.rclone-config.url|") == 0,
                 "Alias from the per-user INI; the plugin-directory INI is not merged in");
 
     /* An INI next to wincmd.ini takes over from both, also without a reload */
     EXPECT_TRUE(write_file(tc_ini, "[Configs]\r\nFromDefaultIniName=x.conf\r\n"), "Write INI next to wincmd.ini");
-    EXPECT_TRUE(list_names(&p, L"\\", names, _countof(names), NULL) == 1 &&
-                    wcscmp(names, L"FromDefaultIniName|") == 0,
+    EXPECT_TRUE(list_names(&p, L"\\", names, _countof(names), NULL) == 2 &&
+                    wcscmp(names, L"FromDefaultIniName|FromDefaultIniName.rclone-config.url|") == 0,
                 "Alias from the INI next to wincmd.ini; the per-user INI is not merged in");
     EXPECT_TRUE(DeleteFileW(tc_ini), "Remove the INI next to wincmd.ini");
 
@@ -993,6 +997,117 @@ static void fake_teardown(FakeSetup* s) {
     delete_tree(s->dir);
 }
 
+/* TRUE when `lnk` is an internet shortcut to the file `path` (of the characters test paths have) */
+static BOOL shortcut_leads_to(const WCHAR* lnk, const WCHAR* path) {
+    static const char prefix[] = "[InternetShortcut]\r\nURL=file:///";
+    static const char digits[] = "0123456789ABCDEF";
+    char expected[MAX_PATH * 9 + 64], utf8[MAX_PATH * 3] = {0};
+    int bytes = WideCharToMultiByte(CP_UTF8, 0, path, -1, utf8, (int)sizeof(utf8), NULL, NULL); /* With the NUL */
+    if (bytes <= 1) return FALSE;
+    memcpy(expected, prefix, sizeof(prefix) - 1);
+    size_t n = sizeof(prefix) - 1;
+    for (int i = 0; i < bytes - 1; ++i) {
+        if (n + 6 > sizeof(expected)) return FALSE; /* Room for "%XX" and "\r\n" with its NUL */
+        unsigned char c = (unsigned char)utf8[i];
+        if (c == ' ' || c == '#' || c >= 0x80) {
+            expected[n++] = '%';
+            expected[n++] = digits[c >> 4];
+            expected[n++] = digits[c & 15];
+        } else {
+            expected[n++] = c == '\\' ? '/' : (char)c;
+        }
+    }
+    if (n + 3 > sizeof(expected)) return FALSE;
+    memcpy(expected + n, "\r\n", 3);
+    return count_in_file(lnk, expected) == 1;
+}
+
+/* The URL of [InternetShortcut.W], which Windows reads first, decoded from its UTF-7 */
+static BOOL shortcut_utf7(const WCHAR* lnk, WCHAR* out, size_t cap) {
+    char text[4096] = "";
+    FILE* f         = NULL;
+    out[0]          = L'\0';
+    if (_wfopen_s(&f, lnk, L"rb") != 0 || !f) return FALSE;
+    text[fread(text, 1, sizeof(text) - 1, f)] = '\0';
+    fclose(f);
+    static const char section[] = "\r\n[InternetShortcut.W]\r\nURL=";
+    const char* url             = strstr(text, section);
+    if (!url) return FALSE;
+    url += sizeof(section) - 1;
+    int n = MultiByteToWideChar(CP_UTF7, 0, url, (int)strcspn(url, "\r\n"), out, (int)cap - 1);
+    out[n > 0 ? n : 0] = L'\0';
+    return n > 0;
+}
+
+/* "<alias>.rclone-config.url" at the root: a shortcut to the configuration file, written without rclone */
+static void fake_config_links(FakeSetup* s) {
+    const Plugin* p = &s->p;
+    WCHAR lnk[MAX_PATH], conf[MAX_PATH], wide[MAX_PATH * 3], names[2048], properties[] = L"properties", root[MAX_PATH];
+    swprintf_s(lnk, _countof(lnk), L"%ls\\Enc \u010d.rclone-config.url", s->dir);
+    swprintf_s(conf, _countof(conf), L"%ls\\enc.conf", s->dir);
+    int runs = count_lines(s->rclone_log);
+    EXPECT_TRUE(get_file(p, L"\\Enc.rclone-config.url", lnk, 0, NULL) == FS_FILE_OK && shortcut_leads_to(lnk, conf),
+                "A shortcut copied: it leads to the configuration file");
+    EXPECT_TRUE(get_file(p, L"\\Enc.rclone-config.url", lnk, 0, NULL) == FS_FILE_EXISTS &&
+                    get_file(p, L"\\Enc.rclone-config.url", lnk, FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_OK,
+                "...over an existing file only when told to");
+    EXPECT_TRUE(get_file(p, L"\\Enc", s->local, 0, NULL) == FS_FILE_NOTFOUND &&
+                    get_file(p, L"\\Nothing.rclone-config.url", s->local, 0, NULL) == FS_FILE_NOTFOUND &&
+                    get_file(p, L"\\.rclone-config.url", s->local, 0, NULL) == FS_FILE_NOTFOUND,
+                "A configuration itself is no file, and others have no shortcut");
+    EXPECT_TRUE(count_lines(s->rclone_log) == runs, "...rclone is not run");
+    reset_callbacks(1);
+    wcscpy_s(root, _countof(root), L"\\Enc.rclone-config.url");
+    EXPECT_TRUE(p->execute_w(NULL, root, properties) == FS_EXEC_OK && g_e2e_msg_dialogs == 1 &&
+                    wcsstr(g_e2e_last_msg, conf) != NULL,
+                "Alt+Enter on it: the configuration's file");
+    DeleteFileW(lnk);
+
+    /* No shortcut to a file that is not there; an alias of the shortcut's name is that alias */
+    EXPECT_TRUE(write_utf8(s->ini, L"[Settings]\r\nRclonePath=%ls\r\n[Configs]\r\nGone=gone.conf\r\nA=plain.conf\r\n"
+                                   L"A.rclone-config.url=enc.conf\r\n", g_fake_rclone) &&
+                    list_names(p, L"\\", names, _countof(names), NULL) == 4 &&
+                    wcscmp(names, L"Gone|A|A.rclone-config.url|A.rclone-config.url.rclone-config.url|") == 0,
+                "No shortcut to a missing file, nor under the name of a configuration");
+    WCHAR appdata[MAX_PATH] = {0};
+    GetEnvironmentVariableW(L"APPDATA", appdata, _countof(appdata));
+    swprintf_s(conf, _countof(conf), L"%ls\\rclone", s->dir);
+    CreateDirectoryW(conf, NULL);
+    wcscat_s(conf, _countof(conf), L"\\rclone.conf");
+    EXPECT_TRUE(write_file(conf, "") && SetEnvironmentVariableW(L"APPDATA", s->dir), "rclone's own configuration file");
+    EXPECT_TRUE(list_names(p, L"\\", names, _countof(names), NULL) == 4 &&
+                    get_file(p, L"\\Gone.rclone-config.url", lnk, 0, NULL) == FS_FILE_NOTFOUND,
+                "...which is not taken for the missing one");
+    EXPECT_TRUE(write_utf8(s->ini, L"[Settings]\r\nRclonePath=%ls\r\n", g_fake_rclone) &&
+                    list_names(p, L"\\", names, _countof(names), NULL) == 2 &&
+                    wcscmp(names, L"DefaultConfig|DefaultConfig.rclone-config.url|") == 0 &&
+                    get_file(p, L"\\DefaultConfig.rclone-config.url", lnk, 0, NULL) == FS_FILE_OK &&
+                    shortcut_leads_to(lnk, conf),
+                "...but has its shortcut when no configuration is set");
+    swprintf_s(conf, _countof(conf), L"%ls\\\u010d #1.conf", s->dir);
+    EXPECT_TRUE(write_file(conf, "") &&
+                    write_utf8(s->ini, L"[Settings]\r\nRclonePath=%ls\r\n[Configs]\r\nA=%ls\r\n", g_fake_rclone, conf) &&
+                    get_file(p, L"\\A.rclone-config.url", lnk, FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_OK &&
+                    shortcut_leads_to(lnk, conf) && shortcut_utf7(lnk, wide, _countof(wide)) &&
+                    wcsncmp(wide, L"file:///", 8) == 0 && wcsstr(wide, L"/\u010d%20%231.conf") != NULL,
+                "A path with other characters: percent-encoded, and in UTF-7 for Windows");
+    EXPECT_TRUE(conf[0] != L'\\' && write_utf8(s->ini, L"[Settings]\r\nRclonePath=%ls\r\n[Configs]\r\nA=\\\\?\\%ls\r\n",
+                                               g_fake_rclone, conf) &&
+                    get_file(p, L"\\A.rclone-config.url", lnk, FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_OK &&
+                    shortcut_leads_to(lnk, conf),
+                "...also written with \\\\?\\");
+    WIN32_FIND_DATAW item;
+    WIN32_FILE_ATTRIBUTE_DATA attr;
+    EXPECT_TRUE(find_entry(p, L"\\", L"A.rclone-config.url", &item) &&
+                    GetFileAttributesExW(lnk, GetFileExInfoStandard, &attr) && item.nFileSizeLow == attr.nFileSizeLow,
+                "...listed with its size");
+    DeleteFileW(lnk);
+    DeleteFileW(conf);
+    SetEnvironmentVariableW(L"APPDATA", appdata);
+    EXPECT_TRUE(write_fake_ini(s, L""), "The INI restored");
+    reset_callbacks(1);
+}
+
 /* Listing and copying from an unencrypted configuration */
 static void fake_browse_and_copy(FakeSetup* s) {
     const Plugin* p = &s->p;
@@ -1000,9 +1115,10 @@ static void fake_browse_and_copy(FakeSetup* s) {
     DWORD error = 0;
     reset_callbacks(1);
 
-    EXPECT_TRUE(list_names(p, L"\\", names, _countof(names), NULL) == 4 &&
-                    wcscmp(names, L"Plain|Enc|PwCmd|BadSetting|") == 0,
-                "The configurations, in the INI's order");
+    EXPECT_TRUE(list_names(p, L"\\", names, _countof(names), NULL) == 8 &&
+                    wcscmp(names, L"Plain|Enc|PwCmd|BadSetting|Plain.rclone-config.url|Enc.rclone-config.url|PwCmd.rclone-config.url|BadSetting.rclone-config.url|") == 0,
+                "The configurations, in the INI's order, then a shortcut to the file of each");
+    fake_config_links(s);
     EXPECT_TRUE(list_names(p, L"\\Plain", names, _countof(names), &error) == 3 &&
                     wcscmp(names, L"fk|My Drive|čeština|") == 0,
                 "The remotes from the file; one from the environment and an unusable name left out");

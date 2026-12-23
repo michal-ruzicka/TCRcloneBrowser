@@ -272,6 +272,19 @@ RcloneResult rclone_bucket_versioning(
     size_t err_capacity
 );
 
+/*
+ * Writes `data` as the local file `local_dest_path` dated `mtime` (NULL: now), as rclone_copy_file
+ * writes a copy: a temporary file beside it that replaces it when complete, an existing file only
+ * with `overwrite`. RCLONE_ERR_LOCAL_WRITE when that fails. For files the plugin makes itself.
+ */
+RcloneResult rclone_write_local_file(
+    const WCHAR* local_dest_path,
+    const void* data,
+    size_t len,
+    BOOL overwrite,
+    const FILETIME* mtime
+);
+
 /* One version of a file (rclone_list_versions) */
 typedef struct {
     WIN32_FIND_DATAW find; /* As rclone_list_folder lists it, the file's own name in cFileName */

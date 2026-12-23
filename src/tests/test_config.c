@@ -1085,6 +1085,11 @@ static void test_configs_parsing_and_wfx_root(void) {
     EXPECT_TRUE(h != INVALID_HANDLE_VALUE, "FsFindFirstW on root '\\' should succeed");
     size_t seen = 0;
     do {
+        if (seen == _countof(order)) { /* Then shortcuts to their files */
+            EXPECT_TRUE((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 && wcsstr(fd.cFileName, L".rclone-config.url") != NULL,
+                        "After the aliases only shortcuts");
+            continue;
+        }
         EXPECT_TRUE(seen < _countof(order) && wcscmp(fd.cFileName, order[seen]) == 0, "Root item in file order");
         EXPECT_TRUE((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0, "Root items are folders");
         EXPECT_TRUE(fd.ftLastWriteTime.dwHighDateTime == 0xFFFFFFFF && fd.ftLastWriteTime.dwLowDateTime == 0xFFFFFFFE,

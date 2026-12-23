@@ -1771,6 +1771,36 @@ static RcloneResult copy_commit(CopyState* st, const FILETIME* mtime) {
     return RCLONE_OK;
 }
 
+RcloneResult rclone_write_local_file(
+    const WCHAR* local_dest_path,
+    const void* data,
+    size_t len,
+    BOOL overwrite,
+    const FILETIME* mtime
+) {
+    if (!local_dest_path || local_dest_path[0] == L'\0' || (!data && len > 0)) return RCLONE_ERR_INVALID_ARG;
+    if (!overwrite && GetFileAttributesW(local_dest_path) != INVALID_FILE_ATTRIBUTES) return RCLONE_ERR_LOCAL_WRITE;
+    CopyState st;
+    memset(&st, 0, sizeof(st));
+    st.final_path = local_dest_path;
+    st.overwrite  = overwrite;
+    st.hLocal     = INVALID_HANDLE_VALUE;
+    st.part_path  = make_partial_path(local_dest_path);
+    if (!st.part_path) return RCLONE_ERR_OUT_OF_MEMORY;
+    HANDLE hf    = copy_get_partial(&st);
+    BOOL written = hf != INVALID_HANDLE_VALUE;
+    for (size_t done = 0; written && done < len;) {
+        DWORD part = len - done > COPY_CHUNK_BYTES ? COPY_CHUNK_BYTES : (DWORD)(len - done), got = 0;
+        written    = WriteFile(hf, (const char*)data + done, part, &got, NULL) && got == part;
+        done += got;
+    }
+    RcloneResult result = written ? copy_commit(&st, mtime) : RCLONE_ERR_LOCAL_WRITE;
+    if (st.hLocal != INVALID_HANDLE_VALUE) CloseHandle(st.hLocal);
+    if (st.part_created) DeleteFileW(st.part_path);
+    free(st.part_path);
+    return result;
+}
+
 /* Copies a word of rclone's output (spaces and quotes around it dropped) if it is `allowed` characters only */
 static BOOL copy_word(const char* text, size_t len, BOOL (*allowed)(char c), WCHAR* out) {
     while (len > 0 && (text[0] == ' ' || text[0] == '"' || text[0] == '\t' || text[0] == '\r' || text[0] == '\n')) {
