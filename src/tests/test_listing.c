@@ -364,6 +364,43 @@ static void test_size_about(void) {
                 "Sizes in bytes and binary units");
 }
 
+static void test_entries(void) {
+    static const char* const lines[] = {
+        "[",
+        "{\"Path\":\"a/b.txt\",\"Name\":\"b.txt\",\"IsDir\":false},",
+        "{\"Path\":\"a/b-v2026-12-01-120000-250.txt\",\"IsDir\":false},",
+        "{\"Path\":\"a/c-v2026-12-01-120000-250.txt\",\"IsDir\":false},",
+        "{\"Path\":\"d/b-v2026-12-01-120000-250.txt\",\"IsDir\":false},",
+        "{\"Path\":\"d\",\"IsDir\":true}",
+        "]",
+    };
+    static const int deleted[] = {-1, 0, 0, 1, 1, 0, -1};
+    static ListingEntry e;
+    static char latest[LISTING_PATH_BYTES], line[LISTING_PATH_BYTES + 64];
+    ListingStream s;
+    listing_stream_init(&s);
+    for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+        ListingStatus st = listing_stream_entry(&s, lines[i], strlen(lines[i]), &e);
+        EXPECT_TRUE(deleted[i] < 0 ? st == LISTING_SKIP
+                                   : st == LISTING_OK && listing_entry_deleted(&e, latest) == deleted[i],
+                    "An earlier version without its latest is a deleted file");
+        if (i == 1) EXPECT_TRUE(strcmp(e.first, "a") == 0 && e.nested && !e.is_dir, "In the folder a");
+        if (i == 5) EXPECT_TRUE(strcmp(e.first, "d") == 0 && !e.nested && e.is_dir, "The folder d itself");
+    }
+    EXPECT_TRUE(listing_stream_complete(&s), "A complete listing");
+    listing_stream_init(&s);
+    listing_stream_entry(&s, "[", 1, &e);
+    memset(line, 'x', sizeof(line));
+    memcpy(line, "{\"Path\":\"a/", 11);
+    memcpy(line + sizeof(line) - 20, "\",\"IsDir\":false}", 16);
+    EXPECT_TRUE(listing_stream_entry(&s, line, sizeof(line) - 4, &e) == LISTING_OK && e.path_cut &&
+                    strcmp(e.first, "a") == 0 && listing_entry_deleted(&e, latest) == 1,
+                "A path too long to compare counts as deleted: its folder is shown");
+    listing_stream_init(&s);
+    listing_stream_entry(&s, "[", 1, &e);
+    EXPECT_TRUE(listing_stream_entry(&s, "{\"IsDir\":false}", 15, &e) == LISTING_BAD_JSON, "An item without a path");
+}
+
 static void test_features(void) {
     static const struct {
         const char *json, *name, *bucket;
@@ -415,6 +452,7 @@ int main(void) {
     test_version_split();
     test_details();
     test_size_about();
+    test_entries();
     test_features();
     test_shell_safe();
     if (g_tests_failed == 0) {

@@ -1566,6 +1566,36 @@ static void fake_versions(FakeSetup* s, HWND total_cmd) {
                     count_in_file(s->rclone_log, version_details) == details_runs + 1,
                 "...of a version: the file as of the version's time");
 
+    /*
+     * rclone lists folders by any version below them: those holding nothing then, or nothing
+     * deleted, are left out
+     */
+    int below = count_in_file(s->rclone_log, "|lsjson|-R|");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\folders", names, _countof(names), NULL) == 5 &&
+                    count_in_file(s->rclone_log, "|lsjson|-R|") == below,
+                "The folder as it is: as rclone lists it, nothing asked below it");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [2026-12-01 12.00.00]\\folders", names, _countof(names), NULL) == 3 &&
+                    wcscmp(names, L"live|marked|empty|") == 0,
+                "As of a time: without the folders that held nothing; a file of such a name stays");
+    EXPECT_TRUE(count_in_file(s->rclone_log, "|lsjson|-R|--no-modtime|--no-mimetype|--|fk:folders\n") == 1,
+                "...told by one recursive listing");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [deleted]\\folders", names, _countof(names), NULL) == 1 &&
+                    wcscmp(names, L"gone|") == 0,
+                "Deleted files: only the folders that hold some");
+    EXPECT_TRUE(count_in_file(s->rclone_log, "|--s3-versions|--b2-versions|lsjson|-R|--no-modtime|--no-mimetype|--|"
+                                             "fk:folders\n") == 1,
+                "...told by the versions below");
+    ULONGLONG started = GetTickCount64();
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [2026-12-01 12.00.00]\\folders-slow", names, _countof(names), NULL) == 5 &&
+                    GetTickCount64() - started < 15000,
+                "All are shown when it takes too long");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [2026-12-01 12.00.00]\\folders-fail", names, _countof(names), NULL) == 5,
+                "...or fails");
+    below = count_in_file(s->rclone_log, "|lsjson|-R|");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [2026-12-01 12.00.00]", names, _countof(names), NULL) == 5 &&
+                    count_in_file(s->rclone_log, "|lsjson|-R|") == below,
+                "The buckets at the root of the remote are all shown, and not read");
+
     /* The deleted files of a folder: "Deleted files", "<remote> [deleted]" */
     g_copydata.count = 0;
     answer.button    = 1011;
@@ -1579,7 +1609,7 @@ static void fake_versions(FakeSetup* s, HWND total_cmd) {
     answer.button = IDCANCEL;
     EXPECT_TRUE(list_names(p, L"\\Plain\\fk [deleted]\\vers", names, _countof(names), NULL) == 3 &&
                     wcscmp(names, L"gone.txt|olddir|report-v2026-10-01-000000-000.docx|") == 0,
-                "Listed: the files without a latest version, and every folder (also one of deleted files only)");
+                "Listed: the files without a latest version, and the folders holding such files");
     WIN32_FIND_DATAW gone;
     FILETIME deleted_ft = {0, 0}, stored_ft = {0, 0};
     SYSTEMTIME deleted_utc = {2026, 11, 0, 15, 10, 0, 0, 500}, stored_utc = {2026, 11, 0, 1, 8, 0, 0, 0};

@@ -7,7 +7,7 @@
  * Runs rclone.exe for the plugin: the only code that starts it. Every command is one of a fixed
  * set that reads and never writes a remote (rclone_read_version, rclone_list_remotes,
  * rclone_remote_type, rclone_list_folder, rclone_list_versions, rclone_stat, rclone_stat_details,
- * rclone_size, rclone_about, rclone_alias_target, rclone_bucket_versioning, rclone_copy_file); no
+ * rclone_folders_holding, rclone_size, rclone_about, rclone_alias_target, rclone_bucket_versioning, rclone_copy_file); no
  * function takes rclone arguments from its caller, so nothing in the plugin can make rclone change
  * a remote.
  */
@@ -298,6 +298,30 @@ RcloneResult rclone_list_folder(
     const RcloneExecOptions* options,
     WIN32_FIND_DATAW** out_items,
     size_t* out_count,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+);
+
+/*
+ * Which folders among `items` (rclone_list_folder or rclone_list_versions of the same folder)
+ * hold something: holds[i] becomes TRUE for those. rclone lists the S3 and B2 folders of an earlier
+ * time, and with versions, by any version ever stored below them, also by later or deleted ones.
+ *
+ * Runs `rclone lsjson -R --no-modtime -- <remote>:<subpath>`, which lists everything below, and
+ * stops it once every folder is found. `deleted` FALSE: what is there at the options' version_at;
+ * TRUE: deleted files, among the versions. RCLONE_ERR_TIMEOUT after options->timeout_ms: a folder
+ * not found until then may still hold something.
+ */
+RcloneResult rclone_folders_holding(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const WCHAR* remote,
+    const WCHAR* subpath,
+    BOOL deleted,
+    const RcloneExecOptions* options,
+    const WIN32_FIND_DATAW* items,
+    size_t count,
+    BOOL* holds,
     WCHAR* out_error_msg,
     size_t err_capacity
 );

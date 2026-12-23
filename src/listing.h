@@ -59,6 +59,29 @@ void listing_stream_init(ListingStream* s);
  */
 ListingStatus listing_stream_line(ListingStream* s, const char* line, size_t len, ListingItem* out);
 
+/* Longer paths of listing_stream_entry() are cut: S3 and B2 allow 1024 bytes, rclone may write one as three */
+#define LISTING_PATH_BYTES 4096
+
+/* An item of a recursive listing (`rclone lsjson -R`) */
+typedef struct {
+    char path[LISTING_PATH_BYTES];  /* Below the folder listed, '/' between components */
+    int path_cut;                   /* The path was longer */
+    char first[LISTING_NAME_BYTES]; /* Its first component; "" when that is longer */
+    int nested;                     /* The path has more than one component */
+    int is_dir;
+} ListingEntry;
+
+/* listing_stream_line() for a recursive listing: LISTING_OK for an item, whatever its name */
+ListingStatus listing_stream_entry(ListingStream* s, const char* line, size_t len, ListingEntry* out);
+
+/*
+ * For `rclone lsjson -R --s3-versions` (or --b2-versions), which lists a file's latest version
+ * and then its earlier ones: 1 when `e` is an earlier version of a file whose latest is not listed,
+ * that is a deleted file. `latest` (LISTING_PATH_BYTES, "" at first) keeps the last latest version
+ * between the calls.
+ */
+int listing_entry_deleted(const ListingEntry* e, char* latest);
+
 /* TRUE (1) when the stream ended after "]": a complete listing */
 int listing_stream_complete(const ListingStream* s);
 

@@ -134,6 +134,13 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   (`RemoteType`). Never read it from `config show`/`config dump`: they print
   secrets. An alias may start inside a bucket, so its first path component is
   then no bucket (`RemoteType.bucket`).
+- **Empty folders**: rclone filters files by version-at but not folders (S3
+  `CommonPrefixes`, any version below counts), so `drop_empty_folders`
+  removes those without a hit in one `lsjson -R --no-modtime` of the folder
+  (`rclone_folders_holding`, ended at the last hit). Unknown after 5 s: all
+  stay. Not for the buckets at a remote's root. The same for `[deleted]`,
+  with the versions: a hit is an earlier version whose latest is not listed
+  right before it (`listing_entry_deleted`).
 - **Versions of a file**: a file's path used as a folder (`<file>\`, as in
   TCResticBrowser) lists `lsjson --s3-versions --b2-versions
   --use-server-modtime` of its folder, keeping `listing_version_of` matches
@@ -154,7 +161,7 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   no longer exists falls back to its versions when it has any.
 - **Deleted files**: the remote component `<remote> [deleted]`
   (`WfxParsedPath.deleted`, versions_offered only) lists a folder with
-  `rclone_list_versions(file NULL)`: every folder and each file without a
+  `rclone_list_versions(file NULL)`: the folders holding some and each file without a
   latest version, as its newest version (`ftCreationTime` = that version's
   time, what F5 copies with version-at; `ftLastWriteTime` = the newest
   marker after it, else the version's). Kept in the listing cache like any

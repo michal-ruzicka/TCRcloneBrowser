@@ -104,6 +104,19 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     }
     uint64_t count = 0, bytes = 0, sizeless = 0;
     (void)listing_parse_size(text, size, &count, &bytes, &sizeless);
+    ListingStream entries;
+    listing_stream_init(&entries);
+    static ListingEntry entry;
+    static char latest[LISTING_PATH_BYTES];
+    latest[0] = '\0';
+    for (size_t start = 0, end; start < size; start = end + 1) {
+        for (end = start; end < size && text[end] != '\n';) end++;
+        ListingStatus st = listing_stream_entry(&entries, text + start, end - start, &entry);
+        if (st == LISTING_BAD_JSON) break;
+        if (st != LISTING_OK) continue;
+        CHECK(strlen(entry.path) < sizeof(entry.path) && !strchr(entry.first, '/'));
+        (void)listing_entry_deleted(&entry, latest);
+    }
     char remote[64], bucket[16];
     if (!listing_parse_features(text, size, remote, sizeof(remote), bucket, sizeof(bucket))) {
         CHECK(remote[0] == '\0' && bucket[0] == '\0');

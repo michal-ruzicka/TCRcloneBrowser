@@ -100,7 +100,30 @@ static int is_blank(const char* line, size_t len) {
     return 1;
 }
 
-ListingStatus listing_stream_line(ListingStream* s, const char* line, size_t len, ListingItem* out) {
+static ListingStatus parse_entry(const char* json, size_t len, ListingEntry* out) {
+    memset(out, 0, sizeof(*out));
+    JsonDoc* doc = json_parse(json, len);
+    if (!doc) return LISTING_BAD_JSON;
+    const JsonValue* root   = json_root(doc);
+    const JsonValue* is_dir = json_object_get(root, "IsDir");
+    const char* path        = json_string(json_object_get(root, "Path"));
+    int ok = path && is_dir && (is_dir->type == JSON_TRUE || is_dir->type == JSON_FALSE);
+    if (ok) {
+        size_t path_len = strlen(path), first_len = strcspn(path, "/");
+        out->is_dir   = is_dir->type == JSON_TRUE;
+        out->nested   = path[first_len] == '/';
+        out->path_cut = path_len >= sizeof(out->path);
+        if (out->path_cut) path_len = sizeof(out->path) - 1;
+        memcpy(out->path, path, path_len);
+        if (first_len < sizeof(out->first)) memcpy(out->first, path, first_len);
+    }
+    json_free(doc);
+    return ok ? LISTING_OK : LISTING_BAD_JSON;
+}
+
+/* Fills `item`, or without it `entry` */
+static ListingStatus stream_line(ListingStream* s, const char* line, size_t len, ListingItem* item,
+                                 ListingEntry* entry) {
     if (len > 0 && line[len - 1] == '\r') len--;
     if (is_blank(line, len)) return LISTING_SKIP;
     if (s->state == 0) {
@@ -116,10 +139,19 @@ ListingStatus listing_stream_line(ListingStream* s, const char* line, size_t len
     /* An item: only where one may follow ("[" or a comma before it) */
     if ((s->state != 1 && s->state != 4) || line[0] != '{') return LISTING_BAD_JSON;
     int comma = line[len - 1] == ',';
-    ListingStatus st = listing_parse_item(line, comma ? len - 1 : len, out);
+    size_t json_len  = comma ? len - 1 : len;
+    ListingStatus st = item ? listing_parse_item(line, json_len, item) : parse_entry(line, json_len, entry);
     if (st == LISTING_BAD_JSON) return st;
     s->state = comma ? 4 : 2;
     return st;
+}
+
+ListingStatus listing_stream_line(ListingStream* s, const char* line, size_t len, ListingItem* out) {
+    return stream_line(s, line, len, out, NULL);
+}
+
+ListingStatus listing_stream_entry(ListingStream* s, const char* line, size_t len, ListingEntry* out) {
+    return stream_line(s, line, len, NULL, out);
 }
 
 int listing_stream_complete(const ListingStream* s) {
@@ -185,6 +217,24 @@ int listing_version_split(const char* name, char* base, size_t cap, uint64_t* ti
     base[head + ext_len] = '\0';
     *ticks               = t.utc_ticks;
     return LISTING_VERSION_OLDER;
+}
+
+int listing_entry_deleted(const ListingEntry* e, char* latest) {
+    if (e->is_dir) return 0;
+    if (e->path_cut) return 1; /* Not known: better a folder too many */
+    const char* slash = strrchr(e->path, '/');
+    size_t dir_len    = slash ? (size_t)(slash + 1 - e->path) : 0;
+    char base[LISTING_PATH_BYTES];
+    uint64_t ticks = 0;
+    memcpy(base, e->path, dir_len);
+    base[dir_len] = '\0'; /* The name follows; /analyze does not see that (C6054) */
+    if (listing_version_split(e->path + dir_len, base + dir_len, sizeof(base) - dir_len, &ticks) ==
+        LISTING_VERSION_OLDER) {
+        base[sizeof(base) - 1] = '\0';
+        return strcmp(base, latest) != 0;
+    }
+    memcpy(latest, e->path, strlen(e->path) + 1);
+    return 0;
 }
 
 int listing_version_of(const char* name, const char* file, uint64_t* ticks) {

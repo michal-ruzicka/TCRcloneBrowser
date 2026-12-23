@@ -2757,6 +2757,58 @@ static const WCHAR* last_component(const WCHAR* subpath) {
     return subpath + start;
 }
 
+/* How long a listing may take longer to tell which of its folders hold nothing */
+#define EMPTY_FOLDERS_TIMEOUT_MS 5000
+
+/*
+ * Leaves out of a listing of `where` (`items`, `*count` changes) the folders that hold nothing:
+ * as of a time, those with only later or then deleted files below them; with `deleted`, those
+ * without deleted files. rclone lists them all (rclone_folders_holding). When that is not known
+ * within EMPTY_FOLDERS_TIMEOUT_MS, or rclone fails, every folder stays. So do
+ * the folders at the root of an S3 or B2 remote, its buckets: reading them all would take too long.
+ * Only ESC is returned as a failure.
+ */
+static RcloneResult drop_empty_folders(const ConfigCall* call, const WfxParsedPath* where, BOOL deleted,
+                                       WIN32_FIND_DATAW* items, size_t* count) {
+    size_t folders = 0;
+    for (size_t i = 0; i < *count; ++i) {
+        if ((items[i].dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) folders++;
+    }
+    if (folders == 0) return RCLONE_OK;
+    if (!last_component(where->subpath)) {
+        RemoteType type;
+        if (!type_cache_get(call->entry->path, where->remote, &type) ||
+            (type_keeps_versions(type.type) && type.bucket[0] == L'\0')) {
+            return RCLONE_OK;
+        }
+    }
+    BOOL* holds = (BOOL*)calloc(*count, sizeof(BOOL));
+    if (!holds) return RCLONE_OK;
+    RcloneExecOptions exec = *call->exec;
+    exec.timeout_ms        = EMPTY_FOLDERS_TIMEOUT_MS;
+    WCHAR why[256];
+    RcloneResult res = rclone_folders_holding(call->cfg->rclone_path, call->access, where->remote, where->subpath,
+                                              deleted, &exec, items, *count, holds, why, _countof(why));
+    if (res == RCLONE_OK) {
+        size_t kept = 0;
+        for (size_t i = 0; i < *count; ++i) {
+            if ((items[i].dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 || holds[i]) items[kept++] = items[i];
+        }
+        if (kept < *count) {
+            conn_log(FALSE, call->entry->alias, L"%ls:%ls: %u folders left out, nothing %ls in them", where->remote,
+                     where->subpath, (unsigned)(*count - kept), deleted ? L"deleted" : L"was");
+        }
+        *count = kept;
+    } else if (res == RCLONE_ERR_TIMEOUT) {
+        conn_log(FALSE, call->entry->alias, L"%ls:%ls: too much below it to tell empty folders in %u s, all are shown",
+                 where->remote, where->subpath, EMPTY_FOLDERS_TIMEOUT_MS / 1000u);
+    } else if (res != RCLONE_ERR_CANCELLED) {
+        log_write(L"Empty folders of %ls:%ls not told: %ls", where->remote, where->subpath, why);
+    }
+    free(holds);
+    return res == RCLONE_ERR_CANCELLED ? res : RCLONE_OK;
+}
+
 static RcloneResult list_operation(const ConfigCall* call, void* ctx_ptr) {
     ListContext* ctx = (ListContext*)ctx_ptr;
     ULONGLONG started = GetTickCount64();
@@ -2786,6 +2838,15 @@ static RcloneResult list_operation(const ConfigCall* call, void* ctx_ptr) {
             res             = RCLONE_ERR_PATH_NOT_FOUND;
             ctx->names_file = TRUE;
         }
+        if (res != RCLONE_OK) {
+            free(ctx->items);
+            ctx->items = NULL;
+            ctx->count = 0;
+            return res;
+        }
+    }
+    if (ctx->where->version_at[0] != L'\0') {
+        res = drop_empty_folders(call, ctx->where, FALSE, ctx->items, &ctx->count);
         if (res != RCLONE_OK) {
             free(ctx->items);
             ctx->items = NULL;
@@ -2903,8 +2964,7 @@ typedef struct {
 } DeletedContext;
 
 /*
- * The folders of a folder, every one that holds versions (also those holding only deleted
- * files), and its files without a latest version: each as its latest earlier version (the size,
+ * The folders of a folder that hold deleted files (drop_empty_folders), and its files without a latest version: each as its latest earlier version (the size,
  * and that version's time in ftCreationTime: what is copied), dated when it was deleted - the
  * newest deletion marker after that version, else (B2, whose listing has none) the version's time.
  */
@@ -2947,6 +3007,7 @@ static RcloneResult deleted_operation(const ConfigCall* call, void* ctx_ptr) {
         }
     }
     free(list);
+    if (res == RCLONE_OK) res = drop_empty_folders(call, ctx->where, TRUE, ctx->items, &ctx->count);
     if (res != RCLONE_OK) {
         free(ctx->items);
         ctx->items = NULL;

@@ -251,6 +251,11 @@ then local time by Windows' rules.
   bucket the plugin asks rclone (`rclone backend versioning`, read only - see
   below); a bucket that never had versioning would show what is there now,
   less what was added since.
+- Folders that held nothing at that time are left out. rclone lists a folder
+  as soon as any version was ever stored below it, so the plugin reads
+  everything below the folder once more to tell (`rclone lsjson -R`). On a
+  large folder it gives up after 5 seconds and shows all of them. The buckets
+  at the root of a remote are always all shown.
 - Browse, view (`F3`) and copy (`F5`) there as anywhere else; rclone itself
   refuses to change anything in this mode.
 - Offered by default for remotes of type `s3` and `b2`, and for an `alias`
@@ -324,17 +329,17 @@ button goes to the files deleted from it: the folder under
 \\\TCRcloneBrowser\<alias>\<remote> [deleted]\<bucket>\docs\
 ```
 
-It lists every folder that holds versions (also one whose files are all
-deleted) and every file without a latest version, as its last version: its
-size, dated when it was deleted (S3; on B2 when its last version was
-stored).
+It lists every file without a latest version, as its last version: its size,
+dated when it was deleted (S3; on B2 when its last version was stored), and
+the folders that hold deleted files (all folders, when telling them apart
+takes more than 5 seconds, and all buckets at the root of a remote).
 
 - `F5` or `F3` copies or shows that last version, dated when it was stored.
 - `Alt+Enter` on it tells when it was deleted and its last version, proposes
   that version's time for `Go to folder`, and `File versions` lists all its
   versions.
 - One `rclone lsjson --s3-versions` of the folder (two on S3, for the
-  deletion markers), kept like any listing. Only where `File versions` is
+  deletion markers) and one of everything below it, kept like any listing. Only where `File versions` is
   offered: remotes of type `s3` and `b2` that `VersionAt` offers.
 
 ### Encrypted Configuration Files

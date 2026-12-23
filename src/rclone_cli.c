@@ -1326,6 +1326,127 @@ static RcloneResult add_deletion_markers(ListVersionsState* st, const ListVersio
     return res;
 }
 
+/* A folder of the listing, sorted by name (rclone_folders_holding) */
+typedef struct {
+    const WCHAR* name;
+    size_t index;
+} FolderName;
+
+typedef struct {
+    ListingStream stream;
+    ListingEntry entry;
+    char latest[LISTING_PATH_BYTES]; /* listing_entry_deleted() */
+    char last[LISTING_NAME_BYTES];   /* The folder found last: rclone lists what is in one together */
+    const FolderName* folders;
+    size_t count, missing;
+    BOOL* holds;
+    BOOL deleted;
+} HoldingState;
+
+static int compare_folder_names(const void* a, const void* b) {
+    return wcscmp(((const FolderName*)a)->name, ((const FolderName*)b)->name);
+}
+
+static RcloneResult holding_line(const char* line, size_t len, void* ctx) {
+    HoldingState* st = (HoldingState*)ctx;
+    ListingStatus s  = listing_stream_entry(&st->stream, line, len, &st->entry);
+    if (s == LISTING_BAD_JSON) return RCLONE_ERR_JSON_PARSE;
+    if (s == LISTING_SKIP) return RCLONE_OK;
+    const ListingEntry* e = &st->entry;
+    /* Something in a folder; as of a time also the folder itself (an object "<folder>/") */
+    BOOL counts = st->deleted ? listing_entry_deleted(e, st->latest) && e->nested : e->nested || e->is_dir;
+    if (!counts || e->first[0] == '\0' || strcmp(e->first, st->last) == 0) return RCLONE_OK;
+    memcpy(st->last, e->first, strlen(e->first) + 1);
+    WCHAR name[MAX_PATH];
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, e->first, -1, name, MAX_PATH) <= 0) return RCLONE_OK;
+    FolderName key          = {name, 0};
+    const FolderName* found = (const FolderName*)bsearch(&key, st->folders, st->count, sizeof(key), compare_folder_names);
+    if (found && !st->holds[found->index]) {
+        st->holds[found->index] = TRUE;
+        st->missing--;
+    }
+    return st->missing == 0 ? RCLONE_ERR_CANCELLED : RCLONE_OK; /* Nothing left to look for: rclone is ended */
+}
+
+RcloneResult rclone_folders_holding(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const WCHAR* remote,
+    const WCHAR* subpath,
+    BOOL deleted,
+    const RcloneExecOptions* options,
+    const WIN32_FIND_DATAW* items,
+    size_t count,
+    BOOL* holds,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+) {
+    if (out_error_msg && err_capacity > 0) out_error_msg[0] = L'\0';
+    if (!rclone_exe || !access || (count > 0 && (!items || !holds))) return RCLONE_ERR_INVALID_ARG;
+    size_t folder_count = 0;
+    for (size_t i = 0; i < count; ++i) {
+        holds[i] = FALSE;
+        if ((items[i].dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) folder_count++;
+    }
+    if (folder_count == 0) return RCLONE_OK;
+    RcloneResult res    = RCLONE_OK;
+    WCHAR* target       = remote_argument(remote, subpath, &res);
+    FolderName* folders = (FolderName*)malloc(folder_count * sizeof(FolderName));
+    HoldingState* st    = (HoldingState*)calloc(1, sizeof(HoldingState));
+    if (target && (!folders || !st)) res = RCLONE_ERR_OUT_OF_MEMORY;
+    if (!target || !folders || !st) {
+        free(target);
+        free(folders);
+        free(st);
+        return res;
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < count && n < folder_count; ++i) {
+        if ((items[i].dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+        folders[n].name    = items[i].cFileName;
+        folders[n++].index = i;
+    }
+    qsort(folders, n, sizeof(FolderName), compare_folder_names);
+
+    /* The run's options; without times, which on S3 can take a request per file */
+    RcloneOptions run_options;
+    memset(&run_options, 0, sizeof(run_options));
+    run_options.low_level_retries = -1;
+    if (access->options) run_options = *access->options;
+    run_options.no_modtime = TRUE;
+    if (deleted) {
+        run_options.version_at[0] = L'\0';
+        run_options.versions      = TRUE;
+    }
+    RcloneAccess run_access = *access;
+    run_access.options      = &run_options;
+    WCHAR args[MAX_REMOTE_PATH * 2 + 64];
+    _snwprintf_s(args, _countof(args), _TRUNCATE, L"lsjson -R %ls--no-mimetype -- %ls", no_modtime_arg(&run_access),
+                 target);
+    free(target);
+
+    listing_stream_init(&st->stream);
+    st->folders = folders;
+    st->count = st->missing = n;
+    st->holds   = holds;
+    st->deleted = deleted;
+    RcloneExecOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    if (options) opts = *options;
+    opts.line_proc = holding_line;
+    opts.line_ctx  = st;
+    RcloneCommandOutput cmd_out;
+    res = run_and_check(rclone_exe, &run_access, args, &opts, &cmd_out, out_error_msg, err_capacity);
+    if (res == RCLONE_OK) {
+        rclone_free_command_output(&cmd_out);
+        if (!listing_stream_complete(&st->stream)) res = RCLONE_ERR_JSON_PARSE;
+    }
+    if (st->missing == 0) res = RCLONE_OK;
+    free(folders);
+    free(st);
+    return res;
+}
+
 RcloneResult rclone_list_versions(
     const WCHAR* rclone_exe,
     const RcloneAccess* access,

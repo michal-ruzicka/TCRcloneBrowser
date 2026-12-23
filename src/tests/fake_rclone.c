@@ -296,6 +296,39 @@ static int run_mode(const char* cmd, BOOL stat, const char* mode) {
     return 99;
 }
 
+/*
+ * `lsjson -R`: everything below a folder. "folders" lists the folders empty, gone, live and marked
+ * and a file "empty", as rclone does whatever is in them; as of a time only live/ and the object
+ * "marked/" are there, among the versions only gone/ has a deleted file. "folders-slow" takes 20 s,
+ * "folders-fail" fails.
+ */
+static int list_below(const char* mode, BOOL versions) {
+    if (strcmp(mode, "folders-slow") == 0) Sleep(20000);
+    if (strcmp(mode, "folders-fail") == 0) {
+        log_json("error", "AccessDenied");
+        return 1;
+    }
+    if (strcmp(mode, "vers") == 0) {
+        put_out(versions ? "[\n" ITEM("olddir/x-v2026-11-01-080000-000.txt", "x-v2026-11-01-080000-000.txt", "7", "",
+                                      "false") ",\n" ITEM("report-v2026-10-01-000000-000.docx/y-v2026-11-01-080000-000.txt",
+                                                          "y-v2026-11-01-080000-000.txt", "7", "", "false") "\n]\n"
+                         : "[\n]\n");
+        return 0;
+    }
+    if (strncmp(mode, "folders", 7) == 0) {
+        put_out("[\n" ITEM("empty", "empty", "3", "", "false") ",\n");
+        if (versions) {
+            put_out(ITEM("gone/sub/a-v2026-11-01-080000-000.txt", "a-v2026-11-01-080000-000.txt", "7", "", "false") ",\n");
+        }
+        put_out(ITEM("live/b.txt", "b.txt", "5", "", "false") ",\n");
+        if (versions) put_out(ITEM("live/b-v2026-11-01-080000-000.txt", "b-v2026-11-01-080000-000.txt", "5", "", "false") ",\n");
+        put_out(ITEM("marked", "marked", "0", "", "true") "\n]\n");
+        return 0;
+    }
+    put_out("[\n" ITEM("dir/x.txt", "x.txt", "5", "", "false") "\n]\n");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     /* The bytes must reach the copy target exactly as written, without a text-mode "\n" -> "\r\n" */
     if (_setmode(_fileno(stdout), _O_BINARY) == -1) {
@@ -320,6 +353,7 @@ int main(int argc, char** argv) {
     const char* version_at = NULL;
     BOOL versions          = FALSE;
     BOOL version_deleted   = FALSE;
+    BOOL recurse           = FALSE;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--s3-version-at") == 0 && i + 1 < argc) version_at = argv[i + 1];
         if (strcmp(argv[i], "--s3-versions") == 0) versions = TRUE;
@@ -334,6 +368,8 @@ int main(int argc, char** argv) {
             target    = i + 1 < argc ? argv[i + 1] : NULL;
             after_end = argc - i - 2;
             break;
+        } else if (strcmp(argv[i], "-R") == 0) {
+            recurse = TRUE;
         } else if (strcmp(argv[i], "--stat") == 0) {
             stat = TRUE;
         } else if (strncmp(argv[i], "--", 2) != 0 && cmd[0] == '\0') {
@@ -417,6 +453,15 @@ int main(int argc, char** argv) {
     if (versions && version_at) {
         log_json("critical", "Failed to create file system: s3: can't use --s3-versions and --s3-version-at at the same time");
         return 1;
+    }
+    if (recurse) return list_below(mode, versions);
+    if (strncmp(mode, "folders", 7) == 0 && strcmp(cmd, "lsjson") == 0 && !stat) {
+        put_out("[\n" ITEM("empty", "empty", "-1", "2026-12-20T09:30:00Z", "true") ",\n"
+                ITEM("gone", "gone", "-1", "2026-12-20T09:30:00Z", "true") ",\n"
+                ITEM("live", "live", "-1", "2026-12-20T09:30:00Z", "true") ",\n"
+                ITEM("marked", "marked", "-1", "2026-12-20T09:30:00Z", "true") ",\n"
+                ITEM("empty", "empty", "3", "2026-12-20T09:30:00Z", "false") "\n]\n");
+        return 0;
     }
     if (strcmp(mode, "vers") == 0 && strcmp(cmd, "lsjson") == 0 && !stat) {
         put_out("[\n" ITEM("report.docx", "report.docx", "5", "2026-12-20T09:30:00Z", "false") ",\n");
