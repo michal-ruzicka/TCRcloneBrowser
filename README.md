@@ -348,10 +348,15 @@ PasswordCommand="C:\Program Files\GnuPG\bin\gpg.exe" --decrypt --batch --quiet -
 rclone starts the command itself, not through `cmd.exe`: a redirection such
 as `2>nul` would reach the program as an argument. rclone keeps the
 command's error output apart anyway and shows it only when the command
-fails. The plugin ends everything rclone started when rclone ends, so a
-`gpg-agent` that `gpg` starts on its own may end with it and forget the
-cached passphrase; start the agent beforehand (Kleopatra, or
-`gpg-connect-agent /bye`).
+fails.
+
+A `gpg-agent` that `gpg` starts on its own keeps running after rclone has
+ended, even after Total Commander has, and remembers the passphrase as long
+as GnuPG is set to (10 minutes after the last use by default). The plugin's
+**Forget** entry and **Disconnect** do not reach it; `gpgconf --kill
+gpg-agent` makes it forget. If you press `ESC` or a timeout strikes while
+rclone runs, an agent started by that very run ends with it. To avoid that,
+start the agent beforehand (Kleopatra, or `gpg-connect-agent /bye`).
 
 If you set `RCLONE_PASSWORD_COMMAND` for rclone already, take it over with
 `PasswordCommand=%RCLONE_PASSWORD_COMMAND%`: the plugin passes no `RCLONE_*`
@@ -492,8 +497,10 @@ The sample file explains every setting in detail.
   is built from fixed text in one place (`rclone_cli.c`); the settings
   only switch a fixed list of options and never add one of their own.
 - rclone runs hidden, in a job object that ends it and everything it started
-  when the plugin stops it, with only its pipes inherited, in its own folder
-  rather than in Total Commander's current one.
+  when the plugin stops it or Total Commander exits; what it leaves running
+  when it ends by itself is ended too, except with a `PasswordCommand`
+  (`gpg-agent` is meant to stay). It runs with only its pipes inherited, in
+  its own folder rather than in Total Commander's current one.
 - Remotes are never changed, but rclone itself may update your local
   `rclone.conf` while reading, as it does when run on its own: a refreshed
   OAuth token (Google Drive, OneDrive, Dropbox...) is saved there,

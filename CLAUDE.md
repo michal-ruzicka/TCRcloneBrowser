@@ -214,7 +214,9 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
 
 - `CreateProcessW` hidden, suspended, inside a job object with
   `KILL_ON_JOB_CLOSE` (helpers rclone starts - a password command, ssh - end
-  with it), `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (only the pipes are
+  with it; only when rclone exits by itself with a `PasswordCommand` set does
+  `close_job` lift the limit, so that `gpg-agent` stays; `BREAKAWAY_OK` is no
+  substitute, GnuPG 2.5 does not ask for it), `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (only the pipes are
   inherited), stdin is `NUL`, working directory is rclone's own folder. The
   read loop ends when the process exits, not on EOF.
 - **Environment:** every inherited `RCLONE_*` variable is dropped (rclone

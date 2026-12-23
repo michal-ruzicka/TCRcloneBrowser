@@ -417,6 +417,25 @@ static HANDLE contain_in_job(HANDLE process) {
     return NULL;
 }
 
+/*
+ * Closes the job of an rclone that has ended, and with it whatever rclone left running. The
+ * exception is an rclone that exited by itself (`exited`) after running a password command: gpg
+ * starts gpg-agent in the background, which remembers the passphrase and is meant to stay, as it
+ * does when rclone runs outside the plugin. Allowing breakaway instead (JOB_OBJECT_LIMIT_BREAKAWAY_OK)
+ * would not do: GnuPG 2.2 and 2.4 ask for it, 2.5 does not, and a pinentry would survive ESC.
+ */
+static void close_job(HANDLE job, const RcloneAccess* access, BOOL exited) {
+    if (!job) return;
+    if (exited && access && has_text(access->password_command)) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+        memset(&limits, 0, sizeof(limits)); /* No KILL_ON_JOB_CLOSE any more */
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+            log_write(L"  What the password command left running ends with rclone (Windows error %lu)", GetLastError());
+        }
+    }
+    CloseHandle(job);
+}
+
 /* Ends rclone and, with a job, every process it started (a password command, ssh) */
 static void terminate_tree(HANDLE job, HANDLE process) {
     if (!job || !TerminateJobObject(job, 1)) TerminateProcess(process, 1);
@@ -449,8 +468,8 @@ static BOOL exe_folder(const WCHAR* exe, WCHAR* out, size_t cap) {
  *
  * rclone starts suspended and runs only once it is in its own job object (*out_job, NULL if that
  * failed; see contain_in_job), so everything it starts is in the job too: terminate_tree() ends
- * them all on ESC or a timeout, closing the job handle ends what is left once rclone has exited,
- * and Total Commander exiting closes the handle as well.
+ * them all on ESC or a timeout, close_job() ends what is left once rclone has exited (except
+ * after a password command), and Total Commander exiting closes the handle as well.
  */
 static BOOL spawn_hidden(
     WCHAR* cmd_line,
@@ -928,7 +947,7 @@ RcloneResult rclone_exec_command(
     CloseHandle(out_pipe);
     CloseHandle(err_pipe);
     CloseHandle(pi.hProcess);
-    if (job) CloseHandle(job); /* Ends whatever rclone left running */
+    close_job(job, access, exited);
 
     out_result->output       = out.data;
     out_result->length       = out.len;
@@ -1916,6 +1935,6 @@ RcloneResult rclone_copy_file(
     CloseHandle(out_pipe);
     CloseHandle(err_pipe);
     CloseHandle(pi.hProcess);
-    if (job) CloseHandle(job); /* Ends whatever rclone left running */
+    close_job(job, access, exited);
     return result;
 }

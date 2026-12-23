@@ -925,10 +925,22 @@ static BOOL printed_process_ended(const char* text) {
     return ended;
 }
 
+/* TRUE when the process still runs a moment later; ends it */
+static BOOL end_printed_process(const char* text) {
+    unsigned long pid = text ? strtoul(text, NULL, 10) : 0;
+    HANDLE h = pid != 0 ? OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, (DWORD)pid) : NULL;
+    if (!h) return FALSE;
+    BOOL running = WaitForSingleObject(h, 1000) == WAIT_TIMEOUT;
+    if (running) TerminateProcess(h, 0);
+    CloseHandle(h);
+    return running;
+}
+
 /*
  * Processes rclone starts (a password command, ssh: fake_rclone's child-* modes start a helper and
  * print its ID) end with it: on a timeout or ESC together with rclone, after a normal exit when
- * rclone leaves them behind
+ * rclone leaves them behind. Only what stays after a normal exit with a password command lives on
+ * (gpg-agent).
  */
 static void test_process_tree_ends(void) {
     RcloneExecOptions opts;
@@ -950,6 +962,18 @@ static void test_process_tree_ends(void) {
     res = run_fake(L"cat -- fk:child-exit", ACCESS(NULL, NULL, NULL), NULL, &out);
     EXPECT_TRUE(res == RCLONE_OK && printed_process_ended(out.output),
                 "A helper rclone leaves behind is ended when rclone has exited");
+    rclone_free_command_output(&out);
+
+    res = run_fake(L"cat -- fk:child-exit", ACCESS(NULL, NULL, L"some command"), NULL, &out);
+    EXPECT_TRUE(res == RCLONE_OK && end_printed_process(out.output),
+                "With a password command, what rclone leaves behind (gpg-agent) lives on");
+    rclone_free_command_output(&out);
+
+    memset(&opts, 0, sizeof(opts));
+    opts.timeout_ms = 3000;
+    res = run_fake(L"cat -- fk:child-hang", ACCESS(NULL, NULL, L"some command"), &opts, &out);
+    EXPECT_TRUE(res == RCLONE_ERR_TIMEOUT && printed_process_ended(out.output),
+                "A timeout ends the password command's processes too");
     rclone_free_command_output(&out);
 }
 
