@@ -380,6 +380,34 @@ takes more than 5 seconds, and all buckets at the root of a remote).
   deletion markers) and one of everything below it, kept like any listing. Only where `File versions` is
   offered: remotes of type `s3` and `b2` that `VersionAt` offers.
 
+### Lists as CSV Files
+
+Three folders hold a list the plugin makes, for a spreadsheet, a script or
+the quick view (`Ctrl+Q`) of a lister plugin that shows CSV:
+
+| File | In | One line per |
+|---|---|---|
+| `versions.csv` | a folder of `<remote> [versions]` | version of every file in the folder that has earlier ones, the newest first: `latest`, `earlier` or `deleted` (when it was deleted) |
+| `deleted.csv` | a folder of `<remote> [deleted]` | file deleted from the folder, with when it was deleted (S3) and when its last version was stored |
+| `remotes.csv` | a configuration's folder | remote: its type, the remote it leads to (`alias`, `crypt`...), the type it is stored on in the end, and the provider |
+
+- The first two cover the folder itself, not those below it. All have the
+  columns `path` (as rclone writes it, `remote:folder/file`) and `rclone
+  command`, the same as at the bottom of the [properties](#properties-altenter);
+  `version at` is the time for `--s3-version-at`. Times are local, sizes bytes.
+- They are made with rclone each time they are viewed or copied, so they show
+  the size 0 until then. `remotes.csv` takes one `rclone config redacted` and
+  connects to no remote; of the settings it holds only the columns above,
+  never a key or a password.
+- They are UTF-8 with a byte-order mark and separated by the *list separator*
+  of the Windows regional settings, as Excel expects; `CsvSeparator=` under
+  `[Settings]` sets `,`, `;`, `|` or `tab`.
+- Names come from whoever stored the files: where one could start a formula in
+  a spreadsheet, an apostrophe is put before the character. A command that
+  would be changed by that, or that a shell could misread, is left out.
+- A file of that name on the remote takes precedence; the list is then not
+  shown in that folder.
+
 ### Encrypted Configuration Files
 
 When rclone reports that a configuration file is encrypted, the plugin asks
@@ -562,9 +590,9 @@ The sample file explains every setting in detail.
 - Every rclone command the plugin runs only reads: `version`,
   `listremotes`, `lsjson` (with `--stat`, `--metadata`, `--hash`, and the
   S3/B2 options that list versions or show a time), `cat`, `size`, `about`,
-  `backend features` (what an alias leads to), `config redacted` (one
-  remote's settings with the secrets masked, of which only the provider or
-  vendor is used) and `backend versioning` with
+  `backend features` (what an alias leads to), `config redacted` (the
+  settings with the secrets masked, of which only the type, the provider or
+  vendor and the remote an alias leads to are used) and `backend versioning` with
   nothing after the bucket. Each command line
   is built from fixed text in one place (`rclone_cli.c`); the settings
   only switch a fixed list of options and never add one of their own.

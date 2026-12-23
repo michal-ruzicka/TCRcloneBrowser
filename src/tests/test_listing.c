@@ -1,9 +1,11 @@
 /*
- * Tests of listing.c, the parser of what rclone prints: portable C, no Win32.
+ * Tests of listing.c, the parser of what rclone prints, and csv.c: portable C, no Win32.
  */
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include "csv.h"
 #include "listing.h"
 #include "timestamp.h"
 
@@ -402,6 +404,27 @@ static void test_entries(void) {
     EXPECT_TRUE(listing_stream_entry(&s, "{\"IsDir\":false}", 15, &e) == LISTING_BAD_JSON, "An item without a path");
 }
 
+static void test_csv(void) {
+    CsvText t;
+    memset(&t, 0, sizeof(t));
+    csv_begin(&t, ';');
+    csv_field(&t, "a;b");
+    csv_field(&t, "say \"x\"");
+    csv_field(&t, "=1+1");
+    csv_field(&t, "a,-b");
+    csv_field(&t, "");
+    csv_field(&t, "a-b, c");
+    csv_end_record(&t);
+    csv_field(&t, "line\nbreak");
+    csv_end_record(&t);
+    EXPECT_TRUE(!t.failed && strcmp(t.data, "\xEF\xBB\xBF\"a;b\";\"say \"\"x\"\"\";'=1+1;a,'-b;;a-b, c\r\n\"line\nbreak\"\r\n") == 0,
+                "Quoted as RFC 4180 says, nothing starts a formula");
+    EXPECT_TRUE(t.len == strlen(t.data), "Its length");
+    free(t.data);
+    EXPECT_TRUE(csv_literal("rclone lsl \"r:a b\" --s3-versions") && !csv_literal("lsl \"r:a,-b\"") && !csv_literal("@x"),
+                "Whether a value stands as it is");
+}
+
 static void test_features(void) {
     static const struct {
         const char *json, *name, *bucket;
@@ -454,6 +477,7 @@ int main(void) {
     test_details();
     test_size_about();
     test_entries();
+    test_csv();
     test_features();
     test_shell_safe();
     if (g_tests_failed == 0) {

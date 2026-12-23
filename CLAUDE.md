@@ -104,7 +104,7 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   `--use-json-log`, the subcommand, then `--` before the remote path. The
   allowed subcommands are exactly `version`, `listremotes`, `lsjson`,
   `lsjson --stat` (also `--metadata`, `--hash`), `cat`, `size --json`,
-  `about --json`, `config redacted -- <remote>`, `backend features -- <remote>:` and
+  `about --json`, `config redacted [-- <remote>]`, `backend features -- <remote>:` and
   `backend versioning -- <remote>:[<bucket>]` (`lsjson`
   also with `--s3-versions --b2-versions`, and `--s3-version-deleted` only
   with those, never with a version-at time: rclone would then list a file
@@ -134,7 +134,10 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   (`RemoteType`). Never read it from `config show`/`config dump`: they print
   secrets. `config redacted` masks the ones rclone knows, no more, so
   `rclone_remote_service` keeps a single allow-listed key (`provider`,
-  `vendor`, `drive_type`) and never logs the output. An alias may start inside a bucket, so its first path component is
+  `vendor`, `drive_type`) and never logs the output;
+  `rclone_describe_remotes` (`remotes.csv`) likewise keeps `type` and, of
+  `remote`, no options: a connection string may hold keys rclone does not
+  mask. An alias may start inside a bucket, so its first path component is
   then no bucket (`RemoteType.bucket`).
 - **Empty folders**: rclone filters files by version-at but not folders (S3
   `CommonPrefixes`, any version below counts), so `drop_empty_folders`
@@ -176,6 +179,10 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
   listing as `<file>\`. A deletion marker is copied as an empty file (an
   error would stop the copy of a whole folder at each one); one not in the
   cache is looked up first.
+- **Made files** `versions.csv`, `deleted.csv`, `remotes.csv`
+  (`made_file_operation`, `csv.c` after TCResticBrowser): added to listings by
+  `add_made_file`, marked `MADE_FILE_MARK`, made anew at every copy. A remote's
+  own entry of the name wins, also when nothing is cached (`MadeFile.real`).
 - **Properties dialog** (`IDD_AS_OF`, `show_as_of`): details of a file from
   `lsjson --stat --metadata` (`--hash` only for `type_stores_hashes`: local
   and sftp compute hashes by reading the file), formatted and sanitized by
@@ -271,6 +278,7 @@ F5 / F3 on a file         rclone cat -- "<remote>:<path>"  (after the kind is kn
 | `src/main.c` | WFX entry points, path routing, password sessions, listing cache, connection log |
 | `src/config.c` | INI lookup and parsing, `[Config: <alias>]`, `rclone.exe` resolution, `PasswordCommand` splitting |
 | `src/rclone_cli.c` | Process launch, environment, pipes, timeouts, failure classification, the commands |
+| `src/csv.c` | Portable C11: CSV fields (RFC 4180, no formulas) |
 | `src/listing.c` | Portable C11 (no Win32): `lsjson` stream and items, `listremotes --json`, name validation, version names, details/`size`/`about` output |
 | `src/json.c`, `src/timestamp.c` | Portable: strict JSON reader with arena; RFC 3339 to FILETIME ticks, "as of" labels and rclone's version time |
 | `src/log.c` | Optional diagnostic log (UTF-8, appended) |

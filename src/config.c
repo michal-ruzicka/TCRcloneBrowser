@@ -1071,7 +1071,7 @@ BOOL config_load_from_file(const WCHAR* ini_path, PluginConfig* out_config) {
                                out_config->rclone_path_error, CONFIG_ERROR_CHARS);
 
     BOOL root_name_seen = FALSE, log_path_seen = FALSE, timeout_seen = FALSE, reset_seen = FALSE;
-    BOOL cache_seen = FALSE, connection_log_seen = FALSE;
+    BOOL cache_seen = FALSE, connection_log_seen = FALSE, csv_separator_seen = FALSE;
     SectionSettings* sections = NULL; /* [Config: <alias>] sections, applied at the end */
     size_t section_count = 0, section_cap = 0;
     IniReader reader = {ini_text, NULL, 0};
@@ -1095,6 +1095,15 @@ BOOL config_load_from_file(const WCHAR* ini_path, PluginConfig* out_config) {
             } else if (_wcsicmp(key, L"ConnectionLog") == 0) {
                 if (!connection_log_seen) out_config->connection_log = !parse_no(value);
                 connection_log_seen = TRUE;
+            } else if (_wcsicmp(key, L"CsvSeparator") == 0) {
+                if (!csv_separator_seen) {
+                    if (wcscmp(value, L",") == 0 || wcscmp(value, L";") == 0 || wcscmp(value, L"|") == 0) {
+                        out_config->csv_separator = (char)value[0];
+                    } else if (_wcsicmp(value, L"tab") == 0) {
+                        out_config->csv_separator = '\t';
+                    }
+                }
+                csv_separator_seen = TRUE;
             }
             continue;
         }

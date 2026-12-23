@@ -415,6 +415,17 @@ int main(int argc, char** argv) {
     if (strcmp(cmd, "config") == 0) { /* Of a remote's settings only the provider (vendor...) is for the plugin */
         char f_type[32] = "local";
         GetEnvironmentVariableA("FAKE_RCLONE_F_TYPE", f_type, sizeof(f_type));
+        if (strcmp(sub, "redacted") == 0 && !target) { /* The whole file; HUSH: what must not get out */
+            put_out("[demo]\ntype = s3\nprovider = Ceph\naccess_key_id = XXX\nunknown = HUSH\n\n"
+                    "[bucket]\ntype = alias\nremote = demo:demo-bucket\n\n"
+                    "[secret]\nremote = bucket:enc\ntype = crypt\npassword = XXX\n\n"
+                    "[with options]\ntype = alias\nremote = demo,secret_access_key=HUSH:x\n\n"
+                    "[fly]\ntype = alias\nremote = :s3,secret_access_key=HUSH:x\n\n"
+                    "[folder]\ntype = alias\nremote = C:/data\n\n[loop]\ntype = alias\nremote = loop:\n\n"
+                    "[-bad]\ntype = s3\nprovider = HUSH\n\n[cloud]\ntype = webdav\nvendor = nextcloud\n"
+                    "### Double check the config for sensitive info before posting publicly\n");
+            return 0;
+        }
         if (strcmp(sub, "redacted") != 0 || !target || after_end != 0) return 98;
         printf("[%s]\ntype = %s\nprovider = Ceph\nvendor = next\"cloud\nsecret_access_key = XXX\n"
                "### Double check the config for sensitive info before posting publicly\n", target, f_type);

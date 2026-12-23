@@ -25,6 +25,7 @@
 #include <string.h>
 #include "fsplugin.h"
 #include "config.h"
+#include "csv.h"
 #include "rclone_cli.h"
 #include "log.h"
 #include "version.h"
@@ -903,6 +904,15 @@ typedef struct {
  */
 #define HISTORY_LABEL L"versions"
 #define HISTORY_FILE_MARK 0x53524556u
+/*
+ * The files the plugin makes itself, marked likewise in the cached listing: in a folder of
+ * "<remote> [versions]" every version of its files, in one of "<remote> [deleted]" its deleted files,
+ * and in a configuration's folder its remotes. Not shown where the remote has an entry of that name.
+ */
+#define VERSIONS_CSV_NAME L"versions.csv"
+#define DELETED_CSV_NAME  L"deleted.csv"
+#define REMOTES_CSV_NAME  L"remotes.csv"
+#define MADE_FILE_MARK    0x45444D46u
 
 static ULONGLONG filetime_ticks(const FILETIME* ft) {
     return ((ULONGLONG)ft->dwHighDateTime << 32) | ft->dwLowDateTime;
@@ -2960,6 +2970,32 @@ static const WCHAR* last_component(const WCHAR* subpath) {
     return subpath + start;
 }
 
+/*
+ * Adds the made file `name` to `items` (with room for it) unless an entry has that name. Its size is
+ * not known before it is made, so it shows as 0; its date is that of the listing.
+ */
+static void add_made_file(WIN32_FIND_DATAW* items, size_t* count, const WCHAR* name) {
+    for (size_t i = 0; i < *count; ++i) {
+        if (_wcsicmp(items[i].cFileName, name) == 0) return;
+    }
+    WIN32_FIND_DATAW* item = &items[(*count)++];
+    memset(item, 0, sizeof(*item));
+    wcscpy_s(item->cFileName, _countof(item->cFileName), name);
+    item->dwFileAttributes = FILE_ATTRIBUTE_READONLY;
+    item->dwReserved1      = MADE_FILE_MARK;
+    GetSystemTimeAsFileTime(&item->ftLastWriteTime);
+}
+
+/* The made file `where` names (its *_CSV_NAME), or NULL; `v` tells whether the remote has an entry of that name */
+static const WCHAR* made_file_name(const WfxParsedPath* where, const VersionName* v) {
+    if (where->level != WFX_PATH_REMOTE) return NULL;
+    const WCHAR* last = last_component(where->subpath);
+    if (!last) return _wcsicmp(where->remote_folder, REMOTES_CSV_NAME) == 0 ? REMOTES_CSV_NAME : NULL;
+    const WCHAR* name = where->history ? VERSIONS_CSV_NAME : where->deleted ? DELETED_CSV_NAME : NULL;
+    if (!name || _wcsicmp(last, name) != 0 || (v->listed && v->item.dwReserved1 != MADE_FILE_MARK)) return NULL;
+    return name;
+}
+
 /* How long a listing may take longer to tell which of its folders hold nothing */
 #define EMPTY_FOLDERS_TIMEOUT_MS 5000
 
@@ -3025,6 +3061,16 @@ static RcloneResult list_operation(const ConfigCall* call, void* ctx_ptr) {
         if (res == RCLONE_OK) {
             conn_log(FALSE, call->entry->alias, L"%u remotes listed by rclone in %.1f s", (unsigned)ctx->count,
                      (double)(GetTickCount64() - started) / 1000.0);
+        }
+        if (res == RCLONE_OK && ctx->count > 0) {
+            WIN32_FIND_DATAW* more =
+                (WIN32_FIND_DATAW*)realloc(ctx->items, (ctx->count + 1) * sizeof(WIN32_FIND_DATAW));
+            if (more) {
+                size_t with_file = ctx->count;
+                ctx->items       = more;
+                add_made_file(ctx->items, &with_file, REMOTES_CSV_NAME);
+                ctx->count = with_file;
+            }
         }
         return res;
     }
@@ -3170,9 +3216,10 @@ typedef struct {
 } DeletedContext;
 
 /*
- * The folders of a folder that hold deleted files (drop_empty_folders), and its files without a latest version: each as its latest earlier version (the size,
- * and that version's time in ftCreationTime: what is copied), dated when it was deleted - the
- * newest deletion marker after that version, else (B2, whose listing has none) the version's time.
+ * The folders of a folder that hold deleted files (drop_empty_folders), and its files without a
+ * latest version: each as its latest earlier version (the size, and that version's time in
+ * ftCreationTime: what is copied), dated when it was deleted - the newest deletion marker after
+ * that version, else (B2, whose listing has none) the version's time.
  */
 static RcloneResult deleted_operation(const ConfigCall* call, void* ctx_ptr) {
     DeletedContext* ctx = (DeletedContext*)ctx_ptr;
@@ -3183,7 +3230,7 @@ static RcloneResult deleted_operation(const ConfigCall* call, void* ctx_ptr) {
                                             ctx->where->subpath, NULL, ctx->with_deleted, call->exec, &list, &count,
                                             call->err, call->err_cap);
     if (res == RCLONE_OK && count > 0) {
-        ctx->items = (WIN32_FIND_DATAW*)calloc(count, sizeof(WIN32_FIND_DATAW));
+        ctx->items = (WIN32_FIND_DATAW*)calloc(count + 1, sizeof(WIN32_FIND_DATAW)); /* And the made file */
         if (!ctx->items) res = RCLONE_ERR_OUT_OF_MEMORY;
     }
     if (res == RCLONE_OK && count > 1) qsort(list, count, sizeof(RcloneVersion), compare_folder_versions);
@@ -3220,9 +3267,14 @@ static RcloneResult deleted_operation(const ConfigCall* call, void* ctx_ptr) {
         ctx->count = 0;
         return res;
     }
+    BOOL files = FALSE;
+    for (size_t i = 0; i < ctx->count; ++i) {
+        if ((ctx->items[i].dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) files = TRUE;
+    }
     conn_log(FALSE, call->entry->alias, L"%ls:%ls: %u deleted files and folders listed by rclone in %.1f s",
              ctx->where->remote, ctx->where->subpath, (unsigned)ctx->count,
              (double)(GetTickCount64() - started) / 1000.0);
+    if (files) add_made_file(ctx->items, &ctx->count, DELETED_CSV_NAME);
     return RCLONE_OK;
 }
 
@@ -3241,7 +3293,7 @@ static RcloneResult history_operation(const ConfigCall* call, void* ctx_ptr) {
                                             ctx->where->subpath, NULL, FALSE, call->exec, &list, &count, call->err,
                                             call->err_cap);
     if (res == RCLONE_OK && count > 0) {
-        ctx->items = (WIN32_FIND_DATAW*)calloc(count, sizeof(WIN32_FIND_DATAW));
+        ctx->items = (WIN32_FIND_DATAW*)calloc(count + 1, sizeof(WIN32_FIND_DATAW)); /* And the made file */
         if (!ctx->items) res = RCLONE_ERR_OUT_OF_MEMORY;
     }
     if (res == RCLONE_OK && count > 1) qsort(list, count, sizeof(RcloneVersion), compare_folder_versions);
@@ -3276,14 +3328,17 @@ static RcloneResult history_operation(const ConfigCall* call, void* ctx_ptr) {
         ctx->count = 0;
         return res;
     }
+    BOOL files = FALSE;
     for (size_t i = 0; i < ctx->count; ++i) { /* Only now folders: they are not among those checked above */
         if (ctx->items[i].dwReserved1 == HISTORY_FILE_MARK) {
             ctx->items[i].dwFileAttributes = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY;
+            files                          = TRUE;
         }
     }
     conn_log(FALSE, call->entry->alias, L"%ls:%ls: %u folders and files with earlier versions listed by rclone in %.1f s",
              ctx->where->remote, ctx->where->subpath, (unsigned)ctx->count,
              (double)(GetTickCount64() - started) / 1000.0);
+    if (files) add_made_file(ctx->items, &ctx->count, VERSIONS_CSV_NAME);
     return RCLONE_OK;
 }
 
@@ -3366,7 +3421,7 @@ HANDLE __stdcall FsFindFirstW(WCHAR* Path, WIN32_FIND_DATAW* FindData) {
         WIN32_FIND_DATAW item = {0};
         BOOL in_versions      = FALSE;
         listed     = parent && listing_cache_find(parent, entry->path, file, &item, &in_versions) && !in_versions;
-        names_file = listed && ((item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        names_file = listed && item.dwReserved1 != MADE_FILE_MARK && ((item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
                                 (where.history && item.dwReserved1 == HISTORY_FILE_MARK));
         free(parent);
     }
@@ -3485,6 +3540,30 @@ static int show_config_properties(const WCHAR* alias) {
     return FS_EXEC_OK;
 }
 
+/* Alt+Enter on a file the plugin makes: what it is; FALSE for any other path */
+static BOOL show_made_file(const WCHAR* path, const WfxParsedPath* where) {
+    PluginConfig cfg;
+    load_config(&cfg);
+    const RcloneConfigEntry* entry = config_find(&cfg, where->alias);
+    VersionName version;
+    memset(&version, 0, sizeof(version));
+    if (entry) version_name_of(path, entry->path, &version);
+    const WCHAR* name = entry ? made_file_name(where, &version) : NULL;
+    version_name_free(&version);
+    if (name && g_RequestProc) {
+        WCHAR msg[512], unused[4] = {0};
+        _snwprintf_s(msg, _countof(msg), _TRUNCATE,
+                     L"%ls\n\nNot on the remote: the plugin makes this list, with rclone, whenever the file is copied or "
+                     L"viewed. It holds %ls.", name,
+                     wcscmp(name, REMOTES_CSV_NAME) == 0    ? L"the remotes of the configuration, their types and providers"
+                     : wcscmp(name, DELETED_CSV_NAME) == 0 ? L"the files deleted from this folder"
+                                                           : L"every version of the files in this folder that have earlier ones");
+        g_RequestProc(g_PluginNr, RT_MsgOK, cfg.root_name, msg, unused, _countof(unused));
+    }
+    config_free(&cfg);
+    return name != NULL;
+}
+
 int __stdcall FsExecuteFileW(HWND MainWin, WCHAR* RemoteName, WCHAR* Verb) {
     if (!RemoteName || !Verb) return FS_EXEC_ERROR;
     WfxParsedPath where;
@@ -3513,6 +3592,7 @@ int __stdcall FsExecuteFileW(HWND MainWin, WCHAR* RemoteName, WCHAR* Verb) {
     }
     if (_wcsicmp(Verb, L"properties") == 0) {
         if (parsed && where.level == WFX_PATH_REMOTE && !is_forget_entry_name(where.alias)) {
+            if (show_made_file(RemoteName, &where)) return FS_EXEC_OK;
             return show_as_of(MainWin, RemoteName, &where);
         }
         return parsed && where.level == WFX_PATH_CONFIG && !is_forget ? show_config_properties(where.alias) : FS_EXEC_OK;
@@ -3720,6 +3800,223 @@ int __stdcall FsGetFile(char* RemoteName, char* LocalName, int CopyFlags, Remote
     return FS_FILE_NOTSUPPORTED;
 }
 
+static void csv_field_w(CsvText* t, const WCHAR* value) {
+    int bytes  = WideCharToMultiByte(CP_UTF8, 0, value, -1, NULL, 0, NULL, NULL);
+    char* utf8 = bytes > 0 ? (char*)malloc((size_t)bytes) : NULL;
+    if (utf8) WideCharToMultiByte(CP_UTF8, 0, value, -1, utf8, bytes, NULL, NULL);
+    else t->failed = 1;
+    csv_field(t, utf8 ? utf8 : "");
+    free(utf8);
+}
+
+static void csv_header(CsvText* t, const PluginConfig* cfg, const char* const* names, size_t count) {
+    char separator = cfg->csv_separator;
+    WCHAR list[8]  = {0};
+    if (separator == '\0') { /* What Excel expects in a CSV file it opens */
+        separator = GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SLIST, list, (int)_countof(list)) > 0 &&
+                            list[0] > L' ' && list[0] < 0x7F && list[0] != L'"'
+                        ? (char)list[0]
+                        : ',';
+    }
+    csv_begin(t, separator);
+    for (size_t i = 0; i < count; ++i) csv_field(t, names[i]);
+    csv_end_record(t);
+}
+
+/* `ticks` as a date and time spreadsheets recognise, in local time; empty for 0 */
+static void csv_time(CsvText* t, ULONGLONG ticks) {
+    char text[AS_OF_LABEL_CHARS] = "";
+    if (ticks != 0 && timestamp_format_label(ticks, local_offset_at(ticks), TIMESTAMP_LABEL_TYPED, text, sizeof(text)) > 19) {
+        text[19] = '\0'; /* "YYYY-MM-DD HH:MM:SS" */
+    }
+    csv_field(t, text);
+}
+
+/* A command column: "" where the file could not hold it literally, as it would then do something else */
+static void csv_command(CsvText* t, const WCHAR* command) {
+    int bytes  = WideCharToMultiByte(CP_UTF8, 0, command, -1, NULL, 0, NULL, NULL);
+    char* utf8 = bytes > 0 ? (char*)malloc((size_t)bytes) : NULL;
+    if (utf8) WideCharToMultiByte(CP_UTF8, 0, command, -1, utf8, bytes, NULL, NULL);
+    else t->failed = 1;
+    csv_field(t, utf8 && csv_literal(utf8) ? utf8 : "");
+    free(utf8);
+}
+
+/* The size, path, time for rclone and command of a version of `name` in the folder `folder`; `ticks` 0: the latest */
+static void csv_version_columns(CsvText* t, const ConfigCall* call, const WCHAR* remote, const WCHAR* type,
+                                const WCHAR* folder, const WIN32_FIND_DATAW* item, ULONGLONG ticks, BOOL marker) {
+    char bytes[32] = "";
+    if (!marker) {
+        snprintf(bytes, sizeof(bytes), "%llu", ((unsigned long long)item->nFileSizeHigh << 32) | item->nFileSizeLow);
+    }
+    csv_field(t, bytes);
+    WCHAR at[RCLONE_VERSION_AT_CHARS] = {0};
+    if (ticks != 0 && !marker) format_version_at(ticks, at, _countof(at));
+    while (*folder == L'\\') folder++;
+    size_t folder_len = wcslen(folder), cap = folder_len + MAX_PATH * 2 + 8;
+    while (folder_len > 0 && folder[folder_len - 1] == L'\\') folder_len--;
+    WCHAR* path    = (WCHAR*)calloc(cap, sizeof(WCHAR)); /* "<remote>:<path>" */
+    WCHAR* command = (WCHAR*)calloc(PROPS_COMMAND_CHARS, sizeof(WCHAR));
+    if (path && command) {
+        _snwprintf_s(path, cap, _TRUNCATE, L"%ls:%.*ls%ls%ls", remote, (int)folder_len, folder,
+                     folder_len > 0 ? L"\\" : L"", item->cFileName);
+        const WCHAR* below = path + wcslen(remote) + 1;
+        if (!marker) {
+            props_command(call->cfg, call->entry, remote, type, below, wcslen(below), FALSE, at, command,
+                          PROPS_COMMAND_CHARS);
+        }
+        for (WCHAR* p = path; *p; ++p) {
+            if (*p == L'\\') *p = L'/';
+        }
+        csv_field_w(t, path);
+        csv_field_w(t, at);
+        csv_command(t, command);
+    } else {
+        t->failed = 1;
+    }
+    free(path);
+    free(command);
+}
+
+/* What made_file_operation() writes */
+typedef struct {
+    const WfxParsedPath* where;
+    const WCHAR* name; /* made_file_name() */
+    const WCHAR* local_name;
+    BOOL overwrite;
+    BOOL real; /* The remote has an entry of that name after all */
+} MadeFile;
+
+/* versions.csv: the versions of each file that has earlier ones, the newest first; deleted.csv: each deleted file */
+static RcloneResult versions_csv(const ConfigCall* call, MadeFile* ctx, CsvText* t) {
+    BOOL deleted        = wcscmp(ctx->name, DELETED_CSV_NAME) == 0;
+    const WCHAR* remote = ctx->where->remote;
+    const WCHAR* last   = NULL;
+    WCHAR* folder       = split_last(ctx->where->subpath, &last);
+    if (!folder) return RCLONE_ERR_PATH_NOT_FOUND;
+    RemoteType known;
+    memset(&known, 0, sizeof(known));
+    type_cache_get(call->entry->path, remote, &known); /* check_as_of() read it */
+    RcloneVersion* list = NULL;
+    size_t count        = 0;
+    RcloneResult res = rclone_list_versions(call->cfg->rclone_path, call->access, remote, folder, NULL,
+                                            wcscmp(known.type, L"s3") == 0, call->exec, &list, &count, call->err,
+                                            call->err_cap);
+    if (res == RCLONE_OK && count > 1) qsort(list, count, sizeof(RcloneVersion), compare_folder_versions);
+    static const char* const version_columns[] = {"name", "version", "timestamp", "bytes",
+                                                  "path", "version at", "rclone command"};
+    static const char* const deleted_columns[] = {"name", "deleted", "last version", "bytes",
+                                                  "path", "version at", "rclone command"};
+    csv_header(t, call->cfg, deleted ? deleted_columns : version_columns, _countof(version_columns));
+    for (size_t i = 0, end = 0; res == RCLONE_OK && i < count; i = end) {
+        const WCHAR* name = list[i].find.cFileName;
+        BOOL dir          = (list[i].find.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        size_t newest     = SIZE_MAX; /* The newest earlier version */
+        ULONGLONG marker  = 0;        /* The newest deletion */
+        for (end = i; end < count && wcscmp(list[end].find.cFileName, name) == 0 &&
+                      ((list[end].find.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) == dir;
+             ++end) {
+            if (list[end].deleted) {
+                marker = list[end].ticks;
+            } else if (list[end].ticks != 0) {
+                newest = end;
+            }
+        }
+        BOOL latest = list[i].ticks == 0;
+        BOOL listed = !dir && newest != SIZE_MAX && !(deleted && latest);
+        if (listed && _wcsicmp(name, ctx->name) == 0) ctx->real = TRUE;
+        if (!listed) continue;
+        if (deleted) {
+            const RcloneVersion* v = &list[newest];
+            csv_field_w(t, name);
+            csv_time(t, marker > v->ticks ? marker : 0);
+            csv_time(t, v->ticks);
+            csv_version_columns(t, call, remote, known.type, folder, &v->find, v->ticks, FALSE);
+            csv_end_record(t);
+            continue;
+        }
+        for (size_t k = 0; k < end - i; ++k) { /* The latest is first, the others follow from the oldest */
+            const RcloneVersion* v = latest ? &list[k == 0 ? i : end - k] : &list[end - 1 - k];
+            ULONGLONG time         = v->ticks;
+            if (time == 0 && v->find.ftLastWriteTime.dwHighDateTime != 0xFFFFFFFF) {
+                time = filetime_ticks(&v->find.ftLastWriteTime);
+            }
+            csv_field_w(t, name);
+            csv_field(t, v->ticks == 0 ? "latest" : v->deleted ? "deleted" : "earlier");
+            csv_time(t, time);
+            csv_version_columns(t, call, remote, known.type, folder, &v->find, v->ticks, v->deleted);
+            csv_end_record(t);
+        }
+    }
+    free(list);
+    free(folder);
+    return res;
+}
+
+static const RcloneRemoteInfo* find_remote_info(const RcloneRemoteInfo* list, size_t count, const WCHAR* name) {
+    for (size_t i = 0; i < count; ++i) {
+        if (wcscmp(list[i].name, name) == 0) return &list[i];
+    }
+    return NULL;
+}
+
+/* remotes.csv: every remote of the configuration, from its settings alone */
+static RcloneResult remotes_csv(const ConfigCall* call, CsvText* t) {
+    RcloneRemoteInfo* list = NULL;
+    size_t count           = 0;
+    RcloneResult res = rclone_describe_remotes(call->cfg->rclone_path, call->access, call->exec, &list, &count,
+                                               call->err, call->err_cap);
+    WCHAR* command = (WCHAR*)calloc(PROPS_COMMAND_CHARS, sizeof(WCHAR));
+    if (!command) t->failed = 1;
+    static const char* const columns[] = {"name", "type", "leads to", "storage type", "provider", "path", "rclone command"};
+    csv_header(t, call->cfg, columns, _countof(columns));
+    for (size_t i = 0; res == RCLONE_OK && command && i < count; ++i) {
+        const RcloneRemoteInfo *end = &list[i], *alias = &list[i], *next = NULL;
+        BOOL fly = FALSE;
+        for (int depth = 0; depth < 16; ++depth) { /* To what everything is stored on in the end */
+            fly = end->leads_to[0] == L':';
+            next = end->behind[0] != L'\0' ? find_remote_info(list, count, end->behind) : NULL;
+            if (!next) break;
+            if (alias == end && wcscmp(end->type, L"alias") == 0) alias = next;
+            end = next;
+        }
+        WCHAR storage[RCLONE_WORD_CHARS] = {0};
+        if (fly) { /* ":<type>:" */
+            wcsncpy_s(storage, _countof(storage), end->leads_to + 1, _TRUNCATE);
+            storage[wcscspn(storage, L":")] = L'\0';
+        } else if (end->leads_to[0] != L'\0' && end->behind[0] == L'\0') { /* A local path */
+            wcscpy_s(storage, _countof(storage), L"local");
+        } else if (end->leads_to[0] == L'\0') {
+            wcscpy_s(storage, _countof(storage), end->type);
+        }
+        csv_field_w(t, list[i].name);
+        csv_field_w(t, list[i].type);
+        csv_field_w(t, list[i].leads_to);
+        csv_field_w(t, storage);
+        csv_field_w(t, fly ? L"" : end->service);
+        WCHAR path[MAX_PATH + 2];
+        _snwprintf_s(path, _countof(path), _TRUNCATE, L"%ls:", list[i].name);
+        csv_field_w(t, path);
+        props_command(call->cfg, call->entry, list[i].name, alias->type, L"", 0, TRUE, L"", command, PROPS_COMMAND_CHARS);
+        csv_command(t, command);
+        csv_end_record(t);
+    }
+    free(command);
+    free(list);
+    return res;
+}
+
+static RcloneResult made_file_operation(const ConfigCall* call, void* ctx_ptr) {
+    MadeFile* ctx = (MadeFile*)ctx_ptr;
+    CsvText t;
+    memset(&t, 0, sizeof(t));
+    RcloneResult res = wcscmp(ctx->name, REMOTES_CSV_NAME) == 0 ? remotes_csv(call, &t) : versions_csv(call, ctx, &t);
+    if (res == RCLONE_OK && t.failed) res = RCLONE_ERR_OUT_OF_MEMORY;
+    if (res == RCLONE_OK && !ctx->real) res = rclone_write_local_file(ctx->local_name, t.data, t.len, ctx->overwrite, NULL);
+    free(t.data);
+    return res;
+}
+
 int __stdcall FsGetFileW(WCHAR* RemoteName, WCHAR* LocalName, int CopyFlags, RemoteInfoStruct* ri) {
     if (!RemoteName || !LocalName || RemoteName[0] == L'\0' || LocalName[0] == L'\0') return FS_FILE_NOTFOUND;
 
@@ -3729,7 +4026,9 @@ int __stdcall FsGetFileW(WCHAR* RemoteName, WCHAR* LocalName, int CopyFlags, Rem
 
     WfxParsedPath where;
     if (!parse_wfx_path(RemoteName, &where) ||
-        (where.level != WFX_PATH_CONFIG && (where.level != WFX_PATH_REMOTE || !last_component(where.subpath)))) {
+        (where.level != WFX_PATH_CONFIG && (where.level != WFX_PATH_REMOTE ||
+                                               (!last_component(where.subpath) &&
+                                                _wcsicmp(where.remote_folder, REMOTES_CSV_NAME) != 0)))) {
         return FS_FILE_NOTFOUND;
     }
 
@@ -3806,7 +4105,15 @@ int __stdcall FsGetFileW(WCHAR* RemoteName, WCHAR* LocalName, int CopyFlags, Rem
         if (res == RCLONE_ERR_PATH_NOT_FOUND) res = RCLONE_OK;
         version.candidate = found;
     }
-    if (res == RCLONE_OK && version.candidate && version.marker && (!version.listed || version.in_versions)) {
+    MadeFile made = {&where, made_file_name(&where, &version), LocalName, (CopyFlags & FS_COPYFLAGS_OVERWRITE) != 0, FALSE};
+    if (res == RCLONE_OK && made.name) {
+        res = run_with_password(&cfg, entry, last_component(where.subpath) ? where.remote : NULL, NULL, &exec,
+                                made_file_operation, &made, err_msg, _countof(err_msg));
+        if (made.real) made.name = NULL; /* Copied as any other */
+    }
+    if (made.name) {
+        /* Written, or failed: `res` */
+    } else if (res == RCLONE_OK && version.candidate && version.marker && (!version.listed || version.in_versions)) {
         /*
          * A deletion marker holds no data: an empty file, its name telling what it is, dated when the
          * file was deleted. An error would stop the copy of a whole folder at each one.

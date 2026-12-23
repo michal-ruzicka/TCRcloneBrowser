@@ -1108,6 +1108,40 @@ static void fake_config_links(FakeSetup* s) {
     reset_callbacks(1);
 }
 
+/* remotes.csv in a configuration's folder: from the masked settings, whatever they hold */
+static void fake_remotes_csv(FakeSetup* s) {
+    const Plugin* p = &s->p;
+    WCHAR path[] = L"\\Plain\\remotes.csv";
+    EXPECT_TRUE(write_fake_ini(s, L"CsvSeparator=;"), "The separator set");
+    EXPECT_TRUE(get_file(p, path, s->local, FS_COPYFLAGS_OVERWRITE, NULL) == FS_FILE_OK &&
+                    count_in_file(s->rclone_log, "|config|redacted\n") == 1 &&
+                    count_in_file(s->rclone_log, "|--|") == 0,
+                "remotes.csv: one run of rclone, connecting to nothing");
+    static const char* const rows[] = {
+        "\xEF\xBB\xBFname;type;leads to;storage type;provider;path;rclone command\r\n",
+        "\ndemo;s3;;s3;Ceph;demo:;\"rclone --config ",
+        "lsl \"\"demo:\"\" --s3-versions --max-depth 1\"\r\n",
+        "\nbucket;alias;demo:demo-bucket;s3;Ceph;bucket:;\"rclone ",
+        "lsl \"\"bucket:\"\" --s3-versions --max-depth 1\"\r\n",
+        "\nsecret;crypt;bucket:enc;s3;Ceph;secret:;\"rclone ",
+        "lsl \"\"secret:\"\" --max-depth 1\"\r\n",
+        "\nwith options;alias;demo:;s3;Ceph;with options:;",
+        "\nfly;alias;:s3:;s3;;fly:;",
+        "\nfolder;alias;C:/data;local;;folder:;",
+        "\nloop;alias;loop:;",
+        "\ncloud;webdav;;webdav;nextcloud;cloud:;",
+    };
+    for (size_t i = 0; i < _countof(rows); ++i) EXPECT_TRUE(count_in_file(s->local, rows[i]) == 1, rows[i]);
+    EXPECT_TRUE(count_in_file(s->local, "HUSH") == 0 && count_in_file(s->local, "XXX") == 0,
+                "...nothing else of the settings, above all no key in a connection string");
+    reset_callbacks(1);
+    EXPECT_TRUE(execute(p, path, L"properties") == FS_EXEC_OK && g_e2e_msg_dialogs == 1 &&
+                    wcsstr(g_e2e_last_msg, L"Not on the remote") != NULL,
+                "Alt+Enter on it: what it is");
+    EXPECT_TRUE(DeleteFileW(s->local) && write_fake_ini(s, L""), "The INI restored");
+    reset_callbacks(1);
+}
+
 /* Listing and copying from an unencrypted configuration */
 static void fake_browse_and_copy(FakeSetup* s) {
     const Plugin* p = &s->p;
@@ -1119,8 +1153,9 @@ static void fake_browse_and_copy(FakeSetup* s) {
                     wcscmp(names, L"Plain|Enc|PwCmd|BadSetting|Plain.rclone-config.url|Enc.rclone-config.url|PwCmd.rclone-config.url|BadSetting.rclone-config.url|") == 0,
                 "The configurations, in the INI's order, then a shortcut to the file of each");
     fake_config_links(s);
-    EXPECT_TRUE(list_names(p, L"\\Plain", names, _countof(names), &error) == 3 &&
-                    wcscmp(names, L"fk|My Drive|čeština|") == 0,
+    fake_remotes_csv(s);
+    EXPECT_TRUE(list_names(p, L"\\Plain", names, _countof(names), &error) == 4 &&
+                    wcscmp(names, L"fk|My Drive|čeština|remotes.csv|") == 0,
                 "The remotes from the file; one from the environment and an unusable name left out");
     EXPECT_TRUE(g_e2e_pwd_prompts == 0 && g_e2e_msg_dialogs == 0, "No prompt, no message");
     EXPECT_TRUE(conn_log_count(L"1:CONNECT \\") == 1, "The connection is announced once");
@@ -1192,7 +1227,7 @@ static void fake_browse_and_copy(FakeSetup* s) {
                 "A folder listed, then refreshed");
     runs            = count_lines(s->rclone_log);
     int from_memory = conn_log_count(L"shown from memory");
-    EXPECT_TRUE(list_names(p, L"\\Plain", names, _countof(names), NULL) == 3 && count_lines(s->rclone_log) == runs + 1,
+    EXPECT_TRUE(list_names(p, L"\\Plain", names, _countof(names), NULL) == 4 && count_lines(s->rclone_log) == runs + 1,
                 "Up to the remotes");
     EXPECT_TRUE(list_names(p, L"\\Plain\\fk\\dir", names, _countof(names), NULL) == 5 &&
                     wcscmp(names, L"dir|a.txt|empty.txt|doc|日本 \"q\".txt|") == 0 &&
@@ -1203,7 +1238,7 @@ static void fake_browse_and_copy(FakeSetup* s) {
                 "Ctrl+R (the same folder again): read by rclone");
     EXPECT_TRUE(write_fake_ini(s, L"ListingCacheSeconds=0"), "Turn the listing cache off");
     runs = count_lines(s->rclone_log);
-    EXPECT_TRUE(list_names(p, L"\\Plain", names, _countof(names), NULL) == 3 &&
+    EXPECT_TRUE(list_names(p, L"\\Plain", names, _countof(names), NULL) == 4 &&
                     list_names(p, L"\\Plain\\fk\\dir", names, _countof(names), NULL) == 5 &&
                     count_lines(s->rclone_log) == runs + 2,
                 "ListingCacheSeconds=0: every folder read by rclone");
@@ -1275,7 +1310,7 @@ static void fake_encrypted(FakeSetup* s) {
     SetEnvironmentVariableW(L"FAKE_RCLONE_PASSWORD", FIXTURE_PASSWORD);
 
     reset_callbacks(0);
-    EXPECT_TRUE(list_names(p, L"\\Enc", names, _countof(names), NULL) == 3, "Listed after the right password");
+    EXPECT_TRUE(list_names(p, L"\\Enc", names, _countof(names), NULL) == 4, "Listed after the right password");
     EXPECT_TRUE(g_e2e_pwd_prompts == 2 && g_e2e_msg_dialogs == 0, "Asked twice: the first answer was wrong");
     EXPECT_WSTR_EQ(g_e2e_last_title, L"Enc - rclone config password", "The alias is in the dialog's title");
     EXPECT_TRUE(wcsncmp(g_e2e_last_prompt, L"Wrong password.", 15) == 0, "The second prompt says the first was wrong");
@@ -1300,14 +1335,14 @@ static void fake_encrypted(FakeSetup* s) {
                     wcscmp(g_e2e_last_msg, L"Forgot 1 remembered configuration password.") == 0,
                 "Enter on the forget entry forgets and goes back to the root");
     EXPECT_TRUE(!root_has_forget_entry(p, NULL), "No forget entry afterwards");
-    EXPECT_TRUE(list_names(p, L"\\Enc", names, _countof(names), NULL) == 3 && g_e2e_pwd_prompts == 1,
+    EXPECT_TRUE(list_names(p, L"\\Enc", names, _countof(names), NULL) == 4 && g_e2e_pwd_prompts == 1,
                 "Asked again after forgetting");
 
     /* A trailing space is pointed out */
     wcscpy_s(remote, MAX_PATH, L"\\\U0001F5D1 Forget 1 Password");
     execute(p, remote, L"open");
     reset_callbacks(5);
-    EXPECT_TRUE(list_names(p, L"\\Enc", names, _countof(names), NULL) == 3 && g_e2e_pwd_prompts == 2 &&
+    EXPECT_TRUE(list_names(p, L"\\Enc", names, _countof(names), NULL) == 4 && g_e2e_pwd_prompts == 2 &&
                     wcsstr(g_e2e_last_prompt, L"ends with a space"),
                 "A refused password with a trailing space: the retry prompt says so");
 
@@ -1333,7 +1368,7 @@ static void fake_encrypted(FakeSetup* s) {
 
     /* A remembered password that stops working is forgotten */
     reset_callbacks(1);
-    EXPECT_TRUE(list_names(p, L"\\Enc", names, _countof(names), NULL) == 3, "Remembered again");
+    EXPECT_TRUE(list_names(p, L"\\Enc", names, _countof(names), NULL) == 4, "Remembered again");
     SetEnvironmentVariableW(L"FAKE_RCLONE_PASSWORD", L"changed elsewhere");
     reset_callbacks(1);
     EXPECT_TRUE(list_names(p, L"\\Enc", names, _countof(names), &error) == -1 && error == ERROR_ACCESS_DENIED &&
@@ -1372,7 +1407,7 @@ static void fake_encrypted(FakeSetup* s) {
     /* Disconnect forgets everything */
     SetEnvironmentVariableW(L"FAKE_RCLONE_PASSWORD", FIXTURE_PASSWORD);
     reset_callbacks(1);
-    EXPECT_TRUE(list_names(p, L"\\Enc", names, _countof(names), NULL) == 3 && root_has_forget_entry(p, NULL),
+    EXPECT_TRUE(list_names(p, L"\\Enc", names, _countof(names), NULL) == 4 && root_has_forget_entry(p, NULL),
                 "Remembered once more");
     WCHAR root[] = L"\\";
     EXPECT_TRUE(s->p.disconnect_w(root) && conn_log_count(L"2:DISCONNECT \\") == 1 && !root_has_forget_entry(p, NULL),
@@ -1382,7 +1417,7 @@ static void fake_encrypted(FakeSetup* s) {
     /* PasswordTimeoutSeconds */
     EXPECT_TRUE(write_fake_ini(s, L"PasswordTimeoutSeconds=1"), "A one-second password timeout");
     reset_callbacks(1);
-    EXPECT_TRUE(list_names(p, L"\\Enc", names, _countof(names), NULL) == 3 && root_has_forget_entry(p, NULL),
+    EXPECT_TRUE(list_names(p, L"\\Enc", names, _countof(names), NULL) == 4 && root_has_forget_entry(p, NULL),
                 "Remembered");
     Sleep(2500);
     EXPECT_TRUE(!root_has_forget_entry(p, NULL), "Forgotten after the timeout");
@@ -1743,8 +1778,8 @@ static void fake_versions(FakeSetup* s, HWND total_cmd) {
                     wcscmp(got, L"\\\\\\TCRcloneBrowser\\Plain\\fk [versions]\\vers\\") == 0,
                 "...goes to <remote> [versions]");
     WIN32_FIND_DATAW entry;
-    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [versions]\\vers", names, _countof(names), NULL) == 5 &&
-                    wcscmp(names, L"gone.txt|olddir|other.txt|report-v2026-10-01-000000-000.docx|report.docx|") == 0 &&
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [versions]\\vers", names, _countof(names), NULL) == 6 &&
+                    wcscmp(names, L"gone.txt|olddir|other.txt|report-v2026-10-01-000000-000.docx|report.docx|versions.csv|") == 0 &&
                     find_entry(p, L"\\Plain\\fk [versions]\\vers", L"report.docx", &entry) &&
                     (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0,
                 "Listed: the files with earlier versions, as folders, also a deleted one, and the folders holding such files");
@@ -1779,6 +1814,42 @@ static void fake_versions(FakeSetup* s, HWND total_cmd) {
                     wcscmp(names, L"gone|live|") == 0,
                 "Not listed before: a deleted file's versions; a folder, without those having no earlier versions");
 
+    /* The lists the plugin makes in those folders, semicolons as CsvSeparator says */
+    EXPECT_TRUE(write_fake_ini(s, L"CsvSeparator=;"), "The separator set");
+    char row[1024], conf_utf8[MAX_PATH * 3];
+    WideCharToMultiByte(CP_UTF8, 0, s->dir, -1, conf_utf8, (int)sizeof(conf_utf8), NULL, NULL);
+    EXPECT_TRUE(get_file(p, L"\\Plain\\fk [versions]\\vers\\versions.csv", s->local, FS_COPYFLAGS_OVERWRITE, NULL) ==
+                        FS_FILE_OK &&
+                    count_in_file(s->local, "\xEF\xBB\xBFname;version;timestamp;bytes;path;version at;rclone command\r\n") == 1,
+                "versions.csv");
+    snprintf(row, sizeof(row), ";4;fk:vers/report.docx;2026-12-01T12:00:00.250999999Z;\"rclone --config \"\"%s\\plain.conf\"\" lsl "
+             "\"\"fk:vers/report.docx\"\" --s3-version-at 2026-12-01T12:00:00.250999999Z\"\r\n", conf_utf8);
+    EXPECT_TRUE(count_in_file(s->local, row) == 1 && count_in_file(s->local, "\nreport.docx;earlier;2026-") == 2,
+                "...the earlier versions with their size, path, time for rclone and command");
+    EXPECT_TRUE(count_in_file(s->local, "\nreport.docx;latest;2026-") == 1 &&
+                    count_in_file(s->local, ";5;fk:vers/report.docx;;\"rclone ") == 1,
+                "...the latest version without a time for rclone");
+    EXPECT_TRUE(count_in_file(s->local, "\nreport.docx;deleted;2026-11-") == 1 &&
+                    count_in_file(s->local, ";;fk:vers/report.docx;;\r\n") == 1 &&
+                    count_in_file(s->local, "\ngone.txt;deleted;2026-11-15 ") == 1 &&
+                    count_in_file(s->local, "olddir") == 0,
+                "...the deletions, also of a deleted file; no folders");
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [deleted]\\vers", names, _countof(names), NULL) == 4 &&
+                    get_file(p, L"\\Plain\\fk [deleted]\\vers\\deleted.csv", s->local, FS_COPYFLAGS_OVERWRITE, NULL) ==
+                        FS_FILE_OK &&
+                    count_in_file(s->local, "name;deleted;last version;bytes;path;version at;rclone command\r\n") == 1 &&
+                    count_in_file(s->local, "\ngone.txt;2026-11-15 ") == 1 &&
+                    count_in_file(s->local, ";7;fk:vers/gone.txt;2026-11-01T08:00:00.000999999Z;\"rclone ") == 1 &&
+                    count_in_file(s->local, "report.docx") == 0,
+                "deleted.csv: the deleted files only");
+    reset_callbacks(1);
+    wcscpy_s(path, _countof(path), L"\\Plain\\fk [deleted]\\vers\\deleted.csv");
+    EXPECT_TRUE(execute(p, path, L"properties") == FS_EXEC_OK &&
+                    g_e2e_msg_dialogs == 1 && wcsstr(g_e2e_last_msg, L"Not on the remote") != NULL,
+                "Alt+Enter on it: what it is");
+    EXPECT_TRUE(write_fake_ini(s, L""), "The INI restored");
+    reset_callbacks(1);
+
     /* The deleted files of a folder: "Deleted files", "<remote> [deleted]" */
     g_copydata.count = 0;
     answer.button    = 1011;
@@ -1790,8 +1861,8 @@ static void fake_versions(FakeSetup* s, HWND total_cmd) {
                     wcscmp(got, L"\\\\\\TCRcloneBrowser\\Plain\\fk [deleted]\\vers\\") == 0,
                 "...going to the folder's deleted files");
     answer.button = IDCANCEL;
-    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [deleted]\\vers", names, _countof(names), NULL) == 3 &&
-                    wcscmp(names, L"gone.txt|olddir|report-v2026-10-01-000000-000.docx|") == 0,
+    EXPECT_TRUE(list_names(p, L"\\Plain\\fk [deleted]\\vers", names, _countof(names), NULL) == 4 &&
+                    wcscmp(names, L"gone.txt|olddir|report-v2026-10-01-000000-000.docx|deleted.csv|") == 0,
                 "Listed: the files without a latest version, and the folders holding such files");
     WIN32_FIND_DATAW gone;
     FILETIME deleted_ft = {0, 0}, stored_ft = {0, 0};
@@ -2199,7 +2270,7 @@ static void test_live_rclone(void) {
     WCHAR names[2048];
     DWORD error = 0;
     reset_callbacks(1);
-    EXPECT_TRUE(list_names(&p, L"\\Plain", names, _countof(names), NULL) == 2 && wcscmp(names, L"loc|data|") == 0,
+    EXPECT_TRUE(list_names(&p, L"\\Plain", names, _countof(names), NULL) == 3 && wcscmp(names, L"loc|data|remotes.csv|") == 0,
                 "The remotes of the live configuration");
     EXPECT_TRUE(list_names(&p, L"\\Plain\\data", names, _countof(names), NULL) == 1 && wcscmp(names, L"sub dir|") == 0,
                 "A remote's root");

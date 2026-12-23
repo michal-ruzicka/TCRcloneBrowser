@@ -70,7 +70,7 @@ jobs:
           mkdir -p ../build/linux
           SAN="-fsanitize=address,undefined -fno-sanitize-recover=all"
           clang -std=c11 -Wall -Wextra -Werror -g -O1 -I. $SAN tests/test_json.c json.c -o ../build/linux/test_json
-          clang -std=c11 -Wall -Wextra -Werror -g -O1 -I. $SAN tests/test_listing.c listing.c timestamp.c json.c -o ../build/linux/test_listing
+          clang -std=c11 -Wall -Wextra -Werror -g -O1 -I. $SAN tests/test_listing.c listing.c csv.c timestamp.c json.c -o ../build/linux/test_listing
           ../build/linux/test_json
           ../build/linux/test_listing
 

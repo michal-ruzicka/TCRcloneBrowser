@@ -1106,6 +1106,20 @@ static void test_configs_parsing_and_wfx_root(void) {
                 "The default configuration: rclone finds its file itself");
     config_free(&cfg);
 
+    /* CsvSeparator: one of four, else the Windows list separator (0) */
+    static const struct {
+        const char* ini;
+        char expected;
+    } separators[] = {{"CsvSeparator=;", ';'}, {"CsvSeparator=,", ','}, {"CsvSeparator=|", '|'}, {"CsvSeparator=TAB", '\t'},
+                      {"CsvSeparator=x", '\0'}, {"RootName=x", '\0'}, {"CsvSeparator=;\r\nCsvSeparator=,", ';'}};
+    for (size_t i = 0; i < _countof(separators); ++i) {
+        char text[128];
+        snprintf(text, sizeof(text), "[Settings]\r\n%s\r\n", separators[i].ini);
+        write_text_file(ini_path, text);
+        EXPECT_TRUE(config_load(&cfg) && cfg.csv_separator == separators[i].expected, "CsvSeparator");
+        config_free(&cfg);
+    }
+
     /* Hundreds of configurations: the array grows */
     enum { CONFIG_COUNT = 300 };
     size_t cap = 64 + (size_t)CONFIG_COUNT * 32;

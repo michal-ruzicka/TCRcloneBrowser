@@ -1946,23 +1946,158 @@ typedef struct {
     WCHAR* value;
 } ServiceSearch;
 
-/* "<key> = <value>" of the one key wanted; every other line is passed over */
+/* The value of a line "<key> = <value>" of `key`, NULL for any other line */
+static const char* setting_value(const char* line, size_t len, const char* key, size_t* value_len) {
+    size_t key_len = strlen(key);
+    if (len > 0 && line[len - 1] == '\r') len--;
+    if (len <= key_len + 3 || memcmp(line, key, key_len) != 0 || memcmp(line + key_len, " = ", 3) != 0) return NULL;
+    *value_len = len - key_len - 3;
+    return line + key_len + 3;
+}
+
+/* Copies a service's name into `out` (RCLONE_SERVICE_CHARS) if it is a plain word */
+static void copy_service(const char* value, size_t len, WCHAR* out) {
+    if (len >= RCLONE_SERVICE_CHARS) return;
+    for (size_t i = 0; i < len; ++i) {
+        char c = value[i];
+        if (!is_letter(c) && !(c >= '0' && c <= '9') && c != '-' && c != '_' && c != '.' && c != ' ') return;
+    }
+    for (size_t i = 0; i < len; ++i) out[i] = (WCHAR)(unsigned char)value[i];
+    out[len] = L'\0';
+}
+
+/* The one key wanted; every other line is passed over */
 static RcloneResult service_line(const char* line, size_t len, void* ctx) {
     const ServiceSearch* s = (const ServiceSearch*)ctx;
-    size_t key_len         = strlen(s->key);
+    size_t value_len       = 0;
+    const char* value      = setting_value(line, len, s->key, &value_len);
+    if (value) copy_service(value, value_len, s->value);
+    return RCLONE_OK;
+}
+
+typedef struct {
+    RcloneRemoteInfo* items;
+    size_t count, cap;
+    BOOL open; /* The lines belong to the last item */
+    WCHAR services[_countof(kServices)][RCLONE_SERVICE_CHARS]; /* Of the last item; its type decides which counts */
+} DescribeState;
+
+static void describe_end(DescribeState* st) {
+    if (!st->open) return;
+    RcloneRemoteInfo* r = &st->items[st->count - 1];
+    for (size_t i = 0; i < _countof(kServices); ++i) {
+        if (wcscmp(r->type, kServices[i].type) == 0) {
+            wcscpy_s(r->service, _countof(r->service), st->services[i]);
+        }
+    }
+    st->open = FALSE;
+}
+
+/* The "remote" setting, without what may be secret in it: see RcloneRemoteInfo.leads_to */
+static void describe_target(const char* value, size_t len, RcloneRemoteInfo* r) {
+    size_t name = 0;
+    if (len > 0 && value[0] == ':') { /* On the fly: ":<type>,<options>:<path>" */
+        size_t end = 1;
+        while (end < len && is_type_char(value[end])) end++;
+        WCHAR type[RCLONE_WORD_CHARS];
+        if (copy_word(value + 1, end - 1, is_type_char, type)) {
+            _snwprintf_s(r->leads_to, _countof(r->leads_to), _TRUNCATE, L":%ls:", type);
+        }
+        return;
+    }
+    if (len > 0 && len < MAX_PATH &&
+        (value[0] == '/' || value[0] == '\\' || (len > 1 && is_letter(value[0]) && value[1] == ':'))) { /* A local path */
+        int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value, (int)len, r->leads_to, MAX_PATH - 1);
+        r->leads_to[n > 0 ? n : 0] = L'\0';
+        return;
+    }
+    while (name < len && value[name] != ':' && value[name] != ',') name++;
+    if (name == len || name >= MAX_PATH || !listing_remote_name_valid(value, name)) return;
+    char text[MAX_PATH * 3];
+    size_t shown = value[name] == ':' ? len : name; /* With options only the name */
+    if (shown + 2 > sizeof(text)) shown = name;
+    memcpy(text, value, shown);
+    if (shown == name) text[shown++] = ':';
+    text[shown] = '\0';
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, r->leads_to, MAX_PATH) <= 0) {
+        text[name]     = ':';
+        text[name + 1] = '\0';
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, r->leads_to, MAX_PATH) <= 0) {
+            r->leads_to[0] = L'\0';
+        }
+    }
+    text[name] = '\0';
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, r->behind, MAX_PATH) <= 0) r->behind[0] = L'\0';
+}
+
+static RcloneResult describe_line(const char* line, size_t len, void* ctx) {
+    DescribeState* st = (DescribeState*)ctx;
     if (len > 0 && line[len - 1] == '\r') len--;
-    if (len <= key_len + 3 || memcmp(line, s->key, key_len) != 0 || memcmp(line + key_len, " = ", 3) != 0) {
+    if (len >= 2 && line[0] == '[' && line[len - 1] == ']') {
+        describe_end(st);
+        char name[LISTING_NAME_BYTES];
+        if (len - 2 >= sizeof(name) || !listing_remote_name_valid(line + 1, len - 2)) return RCLONE_OK;
+        memcpy(name, line + 1, len - 2);
+        name[len - 2] = '\0';
+        if (st->count >= st->cap) {
+            size_t cap          = st->cap ? st->cap * 2 : 16;
+            RcloneRemoteInfo* p = (RcloneRemoteInfo*)realloc(st->items, cap * sizeof(RcloneRemoteInfo));
+            if (!p) return RCLONE_ERR_OUT_OF_MEMORY;
+            st->items = p;
+            st->cap   = cap;
+        }
+        RcloneRemoteInfo* r = &st->items[st->count];
+        memset(r, 0, sizeof(*r));
+        memset(st->services, 0, sizeof(st->services));
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, r->name, MAX_PATH) <= 0) return RCLONE_OK;
+        st->count++;
+        st->open = TRUE;
         return RCLONE_OK;
     }
-    const char* value = line + key_len + 3;
-    size_t value_len  = len - key_len - 3;
-    if (value_len >= RCLONE_SERVICE_CHARS) return RCLONE_OK;
-    for (size_t i = 0; i < value_len; ++i) {
-        char c = value[i];
-        if (!is_letter(c) && !(c >= '0' && c <= '9') && c != '-' && c != '_' && c != '.' && c != ' ') return RCLONE_OK;
+    if (!st->open) return RCLONE_OK;
+    RcloneRemoteInfo* r = &st->items[st->count - 1];
+    size_t value_len    = 0;
+    const char* value   = setting_value(line, len, "type", &value_len);
+    if (value && !copy_word(value, value_len, is_type_char, r->type)) r->type[0] = L'\0';
+    value = setting_value(line, len, "remote", &value_len);
+    if (value) describe_target(value, value_len, r);
+    for (size_t i = 0; i < _countof(kServices); ++i) {
+        value = setting_value(line, len, kServices[i].key, &value_len);
+        if (value) copy_service(value, value_len, st->services[i]);
     }
-    for (size_t i = 0; i < value_len; ++i) s->value[i] = (WCHAR)(unsigned char)value[i];
-    s->value[value_len] = L'\0';
+    return RCLONE_OK;
+}
+
+RcloneResult rclone_describe_remotes(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const RcloneExecOptions* options,
+    RcloneRemoteInfo** out,
+    size_t* out_count,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+) {
+    if (out_error_msg && err_capacity > 0) out_error_msg[0] = L'\0';
+    if (!rclone_exe || !access || !out || !out_count) return RCLONE_ERR_INVALID_ARG;
+    *out       = NULL;
+    *out_count = 0;
+    DescribeState st;
+    memset(&st, 0, sizeof(st));
+    RcloneExecOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    if (options) opts = *options;
+    opts.line_proc = describe_line;
+    opts.line_ctx  = &st;
+    RcloneCommandOutput cmd_out;
+    RcloneResult res = run_and_check(rclone_exe, access, L"config redacted", &opts, &cmd_out, out_error_msg, err_capacity);
+    if (res != RCLONE_OK) {
+        free(st.items);
+        return res;
+    }
+    rclone_free_command_output(&cmd_out);
+    describe_end(&st);
+    *out       = st.items;
+    *out_count = st.count;
     return RCLONE_OK;
 }
 

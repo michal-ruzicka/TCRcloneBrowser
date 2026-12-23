@@ -51,6 +51,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Deleted files:** the dialog's `Deleted files` goes to
   `<remote> [deleted]\<folder>`, which lists the files deleted from a folder,
   dated when they were deleted, to copy their last version.
+- **Lists as CSV files:** `versions.csv` and `deleted.csv` in the folders of
+  versions and deleted files, and `remotes.csv` in a configuration's folder,
+  with rclone paths and commands; `[Settings] CsvSeparator`.
 - **Properties:** `Alt+Enter` inside any remote shows the details of a file
   (`lsjson --stat --metadata`, hashes where the remote stores them), the
   size of a folder (`rclone size`) and the space of the remote (`rclone

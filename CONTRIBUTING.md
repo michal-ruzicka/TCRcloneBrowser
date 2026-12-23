@@ -434,6 +434,7 @@ Total Commander process
 | `main.c` | `DllMain`, the exported WFX entry points, virtual path routing, password sessions, listing cache |
 | `config.c` | `TCRcloneBrowser.ini` lookup and parsing, `[Configs]` and `[Config: <alias>]`, `rclone.exe` resolution |
 | `rclone_cli.c` | `CreateProcessW` with an explicit handle list, environment block (`RCLONE_*` stripped) and job object, pipes (streamed line by line), timeouts and cancellation, failure classification, the version check |
+| `csv.c` | The CSV text of `versions.csv`, `deleted.csv` and `remotes.csv` (portable C11, no Win32) |
 | `listing.c` | `rclone lsjson` and `listremotes --json` output, file and remote name validation, version names, the details of `lsjson --stat --metadata` (sanitized), `size --json` and `about --json` (portable C11, no Win32) |
 | `timestamp.c` | RFC 3339 timestamps as rclone writes them, the "as of" labels of folders and versions, rclone's `--s3-version-at` time (portable C11, no Win32) |
 | `json.c` | Strict read-only JSON reader (portable C11, no Win32) |
@@ -447,7 +448,7 @@ Commander itself disables writing into the plugin; `F6` move arrives as
 `FsGetFileW` with `FS_COPYFLAGS_MOVE` and is refused. The plugin runs no
 rclone subcommand that writes: `version`, `listremotes`, `lsjson` (also
 `--stat`, `--metadata`, `--hash` and the S3/B2 version options), `cat`,
-`size --json`, `about --json`, `config redacted -- <remote>`,
+`size --json`, `about --json`, `config redacted [-- <remote>]`,
 `backend features -- <remote>:` and
 `backend versioning -- <remote>:[<bucket>]`.
 That last one sets versioning when given one more argument, so its command

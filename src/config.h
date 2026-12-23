@@ -55,6 +55,7 @@ typedef struct {
     DWORD password_timeout_s;            /* [Settings] PasswordTimeoutSeconds; 0 = keep until exit */
     BOOL password_timeout_reset_on_use;  /* [Settings] PasswordTimeoutResetOnUse (default FALSE) */
     DWORD listing_cache_s;               /* [Settings] ListingCacheSeconds: how long a listing tells files from folders */
+    char csv_separator;                  /* [Settings] CsvSeparator: , ; | or tab; 0: the Windows list separator */
     BOOL connection_log;                 /* [Settings] ConnectionLog: Total Commander's connections toolbar (default TRUE) */
     RcloneConfigEntry* configs;          /* Heap: [Configs] in file order, or the one CONFIG_DEFAULT_ALIAS entry */
     size_t config_count;

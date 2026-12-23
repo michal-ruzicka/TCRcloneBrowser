@@ -8,8 +8,8 @@
  * set that reads and never writes a remote (rclone_read_version, rclone_list_remotes,
  * rclone_remote_type, rclone_list_folder, rclone_list_versions, rclone_stat, rclone_stat_details,
  * rclone_folders_holding, rclone_size, rclone_about, rclone_alias_target, rclone_remote_service,
- * rclone_bucket_versioning, rclone_copy_file); no function takes rclone arguments from its caller, so nothing in the plugin can make rclone change
- * a remote.
+ * rclone_describe_remotes, rclone_bucket_versioning, rclone_copy_file); no function takes rclone
+ * arguments from its caller, so nothing in the plugin can make rclone change a remote.
  */
 
 typedef enum {
@@ -248,6 +248,32 @@ RcloneResult rclone_remote_service(
     const WCHAR* remote,
     const WCHAR* type,
     WCHAR* out_value,
+    WCHAR* out_error_msg,
+    size_t err_capacity
+);
+
+/* A remote as its settings describe it (rclone_describe_remotes) */
+typedef struct {
+    WCHAR name[MAX_PATH];
+    WCHAR type[RCLONE_WORD_CHARS];
+    WCHAR leads_to[MAX_PATH]; /* The remote an alias, crypt... stores on, its "remote" setting: "<name>:<path>",
+                                 "<name>:" for one with options, ":<type>:" for one defined on the fly, or a local path; "": none */
+    WCHAR behind[MAX_PATH];   /* The name in leads_to, when it is one of the configuration */
+    WCHAR service[RCLONE_SERVICE_CHARS]; /* As rclone_remote_service() */
+} RcloneRemoteInfo;
+
+/*
+ * Every remote of the configuration file with a usable name, in its order, by one run of
+ * `rclone config redacted`: the settings with XXX for the secret ones. rclone does not promise to
+ * know them all, so of the output only the type, the service and where it leads to are kept, the
+ * last without the options a connection string may hold. Connects to nothing. free() `*out`.
+ */
+RcloneResult rclone_describe_remotes(
+    const WCHAR* rclone_exe,
+    const RcloneAccess* access,
+    const RcloneExecOptions* options,
+    RcloneRemoteInfo** out,
+    size_t* out_count,
     WCHAR* out_error_msg,
     size_t err_capacity
 );

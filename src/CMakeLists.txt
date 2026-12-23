@@ -101,6 +101,7 @@ add_library(rclone_core OBJECT
     config.c
     rclone_cli.c
     listing.c
+    csv.c
     json.c
     log.c
     timestamp.c
@@ -134,7 +135,7 @@ endif()
 # The JSON reader is portable C: its tests link nothing but the reader itself.
 add_executable(test_json tests/test_json.c json.c)
 # So are the timestamp parser and the rclone output parser built on it.
-add_executable(test_listing tests/test_listing.c listing.c timestamp.c json.c)
+add_executable(test_listing tests/test_listing.c listing.c csv.c timestamp.c json.c)
 
 add_executable(test_config tests/test_config.c $<TARGET_OBJECTS:rclone_core>)
 target_link_libraries(test_config PRIVATE user32 crypt32)
