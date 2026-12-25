@@ -60,6 +60,8 @@ builds.
 - **Connection log toolbar** in Total Commander, with a Disconnect button
   that forgets every remembered password.
 
+![TCRcloneBrowser shown in action on demo `rclone` config](TCRcloneBrowser.gif)
+
 **Project page:** <https://github.com/michal-ruzicka/TCRcloneBrowser> - source
 code, releases and issue tracker.
 
