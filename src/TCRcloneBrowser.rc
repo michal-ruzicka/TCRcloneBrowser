@@ -1,0 +1,87 @@
+/*
+ * Windows Resource Script for the rclone Total Commander WFX plugin (TCRcloneBrowser.wfx / TCRcloneBrowser.wfx64)
+ *
+ * 1. Icon resource (ID 1): Total Commander loads the FIRST icon resource (by index)
+ *    found in the WFX DLL and displays it next to "TCRcloneBrowser" in Network Neighborhood.
+ * 2. Version resource (VS_VERSION_INFO): displayed in Windows Explorer / Total Commander
+ *    file properties ("Details" tab).
+ * 3. The properties dialog, also showing a remote as of an earlier time (IDD_AS_OF): Total Commander's own
+ *    dialogs (RequestProc) offer no button of the plugin's choosing.
+ */
+
+/* UTF-8 source: the copyright notice below contains non-ASCII characters */
+#pragma code_page(65001)
+
+#include <windows.h>
+#include "version.h"
+#include "resource.h"
+
+1 ICON "TCRcloneBrowser.ico"
+
+/*
+ * Laid out like TCResticBrowser's dialog of a file's versions: Segoe UI 9 (the message font of
+ * Windows since Vista), "Go to folder" the default button. On top the details of the folder or
+ * file and the buttons reading more (Size, Space) or going to its versions and deleted files;
+ * below the remote as of a time: the time field has the focus, and the folder below follows what is
+ * typed (as_of_proc() in main.c); at the bottom the rclone command listing the path. The caption and
+ * the texts of IDC_PROPS_DETAILS, IDC_AS_OF_WHAT, IDC_AS_OF_NOTE and IDC_PROPS_COMMAND are set at run
+ * time.
+ */
+IDD_AS_OF DIALOGEX 0, 0, 320, 323
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Properties"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    EDITTEXT        IDC_PROPS_DETAILS, 7, 7, 306, 96, ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL
+    PUSHBUTTON      "&Size", IDC_PROPS_SIZE, 7, 107, 56, 14
+    PUSHBUTTON      "S&pace", IDC_PROPS_SPACE, 67, 107, 56, 14
+    PUSHBUTTON      "&Deleted files", IDC_PROPS_DELETED, 127, 107, 64, 14
+    PUSHBUTTON      "File &versions", IDC_AS_OF_VERSIONS, 195, 107, 64, 14
+    LTEXT           "", IDC_AS_OF_WHAT, 7, 131, 306, 18
+    EDITTEXT        IDC_AS_OF_TIME, 7, 151, 130, 13, ES_AUTOHSCROLL
+    LTEXT           "YYYY-MM-DD HH:MM:SS[.mmm] [+HH:MM]; without a zone local time; empty: as it is now", -1, 143, 150, 170, 18
+    LTEXT           "", IDC_AS_OF_NOTE, 7, 172, 306, 28
+    LTEXT           "Shown in this folder:", -1, 7, 206, 220, 10
+    PUSHBUTTON      "&Copy path", IDC_AS_OF_COPY, 241, 202, 72, 14
+    EDITTEXT        IDC_AS_OF_PATH, 7, 218, 306, 32, ES_MULTILINE | ES_READONLY | WS_VSCROLL
+    LTEXT           "This item on the rclone command line:", -1, 7, 259, 220, 10
+    PUSHBUTTON      "Copy co&mmand", IDC_PROPS_COPY_COMMAND, 241, 255, 72, 14
+    EDITTEXT        IDC_PROPS_COMMAND, 7, 271, 306, 24, ES_MULTILINE | ES_READONLY | WS_VSCROLL
+    DEFPUSHBUTTON   "&Go to folder", IDC_AS_OF_GO, 203, 302, 56, 14
+    PUSHBUTTON      "Close", IDCANCEL, 263, 302, 50, 14
+END
+
+#ifdef _DEBUG
+#define VER_FILEFLAGS VS_FF_DEBUG
+#else
+#define VER_FILEFLAGS 0x0L
+#endif
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     RCLONE_WFX_VERSION_CSV
+PRODUCTVERSION  RCLONE_WFX_VERSION_CSV
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       VER_FILEFLAGS
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_DLL
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "Michal Růžička Hobby Development\0"
+            VALUE "FileDescription",  "TCRcloneBrowser – read-only rclone remote browser for Total Commander (WFX)\0"
+            VALUE "FileVersion",      RCLONE_WFX_VERSION_STR "\0"
+            VALUE "InternalName",     RCLONE_WFX_FILE_NAME "\0"
+            VALUE "LegalCopyright",   "Copyright (c) 2026 Pietro Partescano, 2026 Michal Růžička. Licensed under the MIT License.\0"
+            VALUE "OriginalFilename", RCLONE_WFX_FILE_NAME "\0"
+            VALUE "ProductName",      "TCRcloneBrowser\0"
+            VALUE "ProductVersion",   RCLONE_WFX_PRODUCT_VER "\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

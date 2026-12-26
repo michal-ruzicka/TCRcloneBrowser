@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <title>TC rclone Browser (16 px)</title>
+  <!-- The same design fitted to the 16 px grid: whole-pixel shutter, label and cloud, no arrow -->
+  <path d="M2 0 H12.5 L16 3.5 V14 A2 2 0 0 1 14 16 H2 A2 2 0 0 1 0 14 V2 A2 2 0 0 1 2 0 Z" fill="#1d3557"/>
+  <rect x="4" y="0" width="7" height="5" fill="#c9d3df"/>
+  <rect x="8" y="1" width="2" height="3" fill="#1d3557"/>
+  <rect x="2" y="7" width="12" height="9" rx="1" fill="#8ecae6"/>
+  <g fill="#1d3557">
+    <circle cx="6" cy="12" r="2"/>
+    <circle cx="8.5" cy="10.5" r="2.5"/>
+    <circle cx="11" cy="12.5" r="1.5"/>
+    <rect x="6" y="12" width="5" height="2"/>
+  </g>
+</svg>

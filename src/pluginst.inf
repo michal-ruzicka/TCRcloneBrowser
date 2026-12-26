@@ -1,0 +1,7 @@
+[plugininstall]
+type=wfx
+file=TCRcloneBrowser.wfx
+description=A read-only Total Commander File System plugin (WFX) that lets you browse the remotes of your rclone configuration and copy files from them, right in Total Commander's panels, without an rclone server.
+defaultdir=TCRcloneBrowser
+version=1.0.0
+release-date=2026-12-26

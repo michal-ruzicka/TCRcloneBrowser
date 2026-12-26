@@ -1,0 +1,32 @@
+# Build output
+/build/
+/dist/
+
+# Live-test inputs and scratch files (tmp\rclone.exe)
+/tmp/
+
+# MSVC / Visual Studio
+.vs/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.idb
+*.res
+
+# Final artifacts (built into build\, but guard against stray copies)
+*.wfx
+*.wfx64
+*.exe
+*.dll
+*.zip
+
+# Editors and OS
+.idea/
+.vscode/
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.swp
+*~

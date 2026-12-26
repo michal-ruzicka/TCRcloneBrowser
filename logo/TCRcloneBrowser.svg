@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="256" height="256">
+  <title>TC rclone Browser</title>
+  <!-- Source of the 24, 32, 48 and 256 px icon frames; 16 px uses TCRcloneBrowser-16.svg.
+       A floppy disk (Total Commander, as in its sibling TCResticBrowser) whose label carries a
+       cloud with an arrow down: files copied from cloud storage. -->
+  <path d="M4 1 H25 L31 7 V28 A3 3 0 0 1 28 31 H4 A3 3 0 0 1 1 28 V4 A3 3 0 0 1 4 1 Z" fill="#1d3557"/>
+  <rect x="8" y="1" width="15" height="9" rx="1" fill="#c9d3df"/>
+  <rect x="18" y="3" width="3" height="5" rx="0.5" fill="#1d3557"/>
+  <rect x="4.5" y="13" width="23" height="18" rx="2" fill="#8ecae6"/>
+  <g fill="#1d3557">
+    <circle cx="11.5" cy="22.5" r="3.5"/>
+    <circle cx="16.5" cy="19.8" r="4.6"/>
+    <circle cx="21.3" cy="23" r="3"/>
+    <rect x="11.5" y="21" width="9.8" height="5" />
+  </g>
+  <path d="M16.5 19 V25.3 M14 23 L16.5 25.5 L19 23" fill="none" stroke="#ffffff" stroke-width="1.6"
+        stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
